@@ -14,6 +14,8 @@
     b { overflow-wrap: anywhere }
     span { flex-shrink: 0 }
     button { font: inherit; font-weight: 500; border: 0; border-radius: 24px; background: var(--astrbot-color-primary, #216d98); color: var(--astrbot-color-on-primary, white); padding: 9px 20px; cursor: pointer }
+    section button { margin-top: 12px }
+    button[aria-disabled] { opacity: .65; cursor: wait }
     img { display: block; margin: 12px auto 0; width: min(320px, 100%); image-rendering: pixelated }
   </style>
   <script type="module" src="./devices.js"></script>

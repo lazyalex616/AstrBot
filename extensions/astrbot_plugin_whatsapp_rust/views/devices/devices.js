@@ -15,14 +15,22 @@ function t(zh, en) {
   return bridge.getLocale().startsWith('zh') ? zh : en;
 }
 
-async function refresh() {
+async function refresh(reconnectId) {
   if (busy || document.hidden) return;
   clearTimeout(timer);
-  busy = button.disabled = true;
+  const focus = document.activeElement?.dataset?.id;
+  busy = true;
+  document.querySelectorAll('button').forEach(el => el.setAttribute('aria-disabled', 'true'));
   let delay = 15000;
   try {
+    if (reconnectId) {
+      hint.textContent = t('正在重新连接…', 'Reconnecting…');
+      await bridge.apiPost('status', {id: reconnectId});
+      delay = 1500;
+    }
     const states = Object.entries(await bridge.apiGet('status'));
     const entries = [];
+    let nextFocus;
     let scan = false;
     for (const [id, info] of states) {
       const row = document.createElement('section');
@@ -33,27 +41,17 @@ async function refresh() {
       state.textContent = t(...(labels[info.state] || labels.unavailable));
       title.append(name, state);
       row.append(title);
-      if (['offline', 'error', 'logged_out'].includes(info.state)) {
+      const ttl = info.expires_at * 1000 - Date.now();
+      if (info.state === 'qr' && !(ttl > 0)) Object.assign(info, {state: 'error', reason: 'expired'});
+      if (['offline', 'error', 'logged_out', 'unavailable'].includes(info.state)) {
         const retry = document.createElement('button');
         retry.type = 'button';
         retry.textContent = info.state === 'logged_out'
           ? t('重新关联原账号', 'Link original account again') : t('重新连接', 'Reconnect');
         if (info.reason === 'expired') state.textContent = t('二维码已过期', 'Code expired');
-        retry.style.marginTop = '12px';
-        retry.onclick = async () => {
-          if (busy) return;
-          clearTimeout(timer);
-          busy = button.disabled = retry.disabled = true;
-          try {
-            await bridge.apiPost('status', {id});
-            hint.textContent = t('正在重新连接…', 'Reconnecting…');
-          } catch {
-            hint.textContent = t('未确认连接结果，请刷新查看。', 'Refresh to check the connection.');
-          } finally {
-            busy = button.disabled = false;
-            timer = setTimeout(refresh, 1500);
-          }
-        };
+        retry.dataset.id = id;
+        retry.onclick = () => refresh(id);
+        if (focus === id) nextFocus = retry;
         row.append(retry);
       }
       if (info.state === 'connecting') delay = 3000;
@@ -62,6 +60,11 @@ async function refresh() {
         img.alt = t('关联设备二维码', 'Device pairing QR');
         img.src = info.qr;
         row.append(img);
+        setTimeout(() => {
+          if (!img.isConnected) return;
+          img.remove();
+          state.textContent = t('二维码已过期', 'Code expired');
+        }, ttl);
         scan = true;
         delay = 3000;
       }
@@ -72,18 +75,23 @@ async function refresh() {
       : scan ? t('在手机 WhatsApp 中打开「已关联设备 → 关联设备」，扫描下方二维码。', 'Open WhatsApp on your phone, then Linked devices → Link a device. Scan the code below.')
         : t('在「机器人」中管理账号。每个实例只关联一个账号。', 'Manage accounts under Platforms. Use a separate instance for each account.');
     list.replaceChildren(...entries);
+    if (focus && !document.hidden) (nextFocus || button).focus({preventScroll: true});
   } catch {
     list.replaceChildren();
-    hint.textContent = t('无法读取设备。请确认已用管理员账号登录，再刷新。', 'Check the owner login, then refresh.');
+    if (reconnectId) delay = 1500;
+    hint.textContent = reconnectId ? t('未确认连接结果，正在刷新。', 'Refreshing to check the connection.')
+      : t('无法读取设备。请确认已用管理员账号登录，再刷新。', 'Check the owner login, then refresh.');
   } finally {
-    busy = button.disabled = false;
+    busy = false;
+    document.querySelectorAll('button').forEach(el => el.removeAttribute('aria-disabled'));
     if (document.hidden) list.replaceChildren();
     else timer = setTimeout(refresh, delay);
   }
 }
 
 await bridge.ready();
-button.onclick = refresh;
+button.disabled = false;
+button.onclick = () => refresh();
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
     clearTimeout(timer);

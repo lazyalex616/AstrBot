@@ -24,29 +24,33 @@ The headless build bundles SQLite and omits GUI dependencies.
 
 ```sh
 cargo build --release --locked --no-default-features
-target/release/astrweave-whatsapp --headless --data-dir ./private-profile
+target/release/astrweave-whatsapp --headless --profile service
 ```
 
-Use private process pipes. Only trusted local code may send commands because an attachment path grants access to files the process can read. Keep stdout out of logs. It contains messages, identifiers and short-lived QR payloads.
+Use private process pipes and keep profiles outside the checkout and build context. Only trusted local code may send commands because an attachment path grants access to files the process can read. Keep stdout out of logs. It contains messages, identifiers and short-lived QR payloads.
 
 Each request occupies a single UTF-8 JSON line of up to 1 MiB with a unique string `id` and an `op`. Responses contain the same `id`, `ok` and either `data` or `error`. Events can arrive between responses. Omit unused fields. Times are Unix seconds.
 
 | Operation | Input and behavior |
 | --- | --- |
-| `status` | Returns `state`, `generation`, `me`, `lid`, `qr`, `error` and `expires_at`. Discard an expired QR even if no replacement has arrived. |
+| `status` | Returns `state`, `generation`, `me`, `lid`, `qr`, `error`, `expires_at` and, once online, `epoch`. Discard an expired QR even if no replacement has arrived. |
 | `chats` | Returns `data.chats` with previews, unread counts and flags. Omit `limit` for the full list. An explicit limit is capped at 100. |
 | `messages` | Requires `chat`. Optional `query`, `starred` and `limit` (1–2000). Returns recent matches in chronological order. |
-| `send` | Requires `chat` and `text` or an absolute `path`. Accepts `reply_to`, an array of JIDs in `mentions`, and `kind` of image, video, audio or document. Returns `data.message_id`. Send captioned audio as a document. |
+| `send` | Requires `chat` and `text` or an absolute `path`. Accepts `reply_to`, an array of JIDs in `mentions`, a document display `filename` and `kind` of image, video, audio or document. Include all source message IDs in `origins` on each reply part, even without a quote. Each is checked immediately before send. Returns `data.message_id`. Send captioned audio as a document. |
 | `download` | Requires `chat` and `message_id`. Returns `data.path` under the profile. Uploads and downloads are limited to 64 MiB each. |
 | `reaction` | Requires `chat`, `message_id` and `text`. An empty string removes the reaction. |
-| `read` | Requires `chat`. Targets `message_id` or the latest 100 messages and clears the local chat counter. |
+| `read` | Requires `chat`. Targets `message_id` or the next 100 unread messages. Only acknowledged incoming messages reduce the local unread count. |
 | `groups`, `members` | Refresh the group list or get membership for a group `chat`. |
 | `pin`, `archive`, `star`, `typing` | Require `chat` and a boolean `enabled`. Star also requires `message_id`. |
 | `reconnect`, `stop` | Restart transport or close gracefully. Wait for process exit before reusing the profile. EOF, SIGINT and Unix SIGTERM also close the client. |
 
 Use numeric JIDs ending in `@s.whatsapp.net`, linked identities ending in `@lid`, or groups ending in `@g.us`. Only route live `message` events into the assistant and skip `from_me`. Messages include `chat`, `sender`, `name`, `is_group`, `message_id`, `timestamp`, `kind`, `text`, `filename`, `mime`, `mentions`, `mentioned_me`, `reply_to`, `reply_sender` and `reply_to_me`. Separate events report status, history progress, changes, reactions, typing and receipts. Verify delivery before retrying a timed-out send.
 
-Each child starts at generation 1. An explicit reconnect announces the next generation, and only an authenticated online session publishes live messages. Track the child process, `me` and `generation`. Drop queued work when the child changes or goes offline. Pass the original message's `me` as `expected_me` and its `generation` as `generation` on sends and downloads. These optional checks reject work for a different account or a previous connection. When restarting after a confirmed unlink, wait for a deliberate `reconnect` request. The acknowledgement means the request was accepted. Wait for a new `qr` or `online` event before proceeding.
+Each child starts at generation 1. An explicit reconnect advances `generation`. Each online transition within it advances `epoch`. Discard pending work on disconnect or process change. Pass the original message's `me` as `expected_me` and copy its `generation` and `epoch` into account requests. Set `deadline_ms` to the absolute Unix time in milliseconds to expire work while queued. A timeout does not cancel a message the server already accepted.
+
+After an unlink, wait for an explicit `reconnect` request. If the connection recovered, or the original generation has changed, the client reports `skipped`. Otherwise wait for a new `qr` or `online` event before proceeding.
+
+The `recall` event reports verified removals learned through catch-up or history sync. Use `me`, `generation`, `epoch`, `chat` and `reply_to` to invalidate matching local memory. Never prompt a model or send a reply for these events.
 
 ## Verification and limits
 

@@ -35,6 +35,7 @@ pub fn show(dir: PathBuf, offline: bool) -> Result<()> {
         .with_inner_size([1090.0, 760.0])
         .with_min_inner_size([410.0, 545.0]);
     let (send, commands) = tokio::sync::mpsc::channel(64);
+    let (stop, closed) = tokio::sync::oneshot::channel::<()>();
     let (events, receive) = mpsc::channel();
     let result = eframe::run_native(
         "AstrWeave · WhatsApp",
@@ -59,6 +60,9 @@ pub fn show(dir: PathBuf, offline: bool) -> Result<()> {
                             commands,
                             output.clone(),
                             offline,
+                            async move {
+                                let _ = closed.await;
+                            },
                         )))
                     });
                     if let Err(e) = result {
@@ -67,6 +71,7 @@ pub fn show(dir: PathBuf, offline: bool) -> Result<()> {
                 })?;
             let mut app = Desktop {
                 send,
+                stop: Some(stop),
                 receive,
                 thread: Some(thread),
                 offline,
@@ -173,7 +178,38 @@ struct Draft {
     document: bool,
 }
 
+impl Draft {
+    fn attach(&mut self, path: &Path) {
+        self.path = path.to_string_lossy().into_owned();
+        self.document = false;
+    }
+
+    fn reconcile_mentions(&mut self, clear: bool) {
+        if clear {
+            let tokens: Vec<_> = self
+                .mentions
+                .iter()
+                .map(|jid| format!("@{}", short(jid)))
+                .collect();
+            self.text = self
+                .text
+                .split_inclusive(char::is_whitespace)
+                .filter(|word| !tokens.iter().any(|token| token == word.trim_end()))
+                .collect();
+            self.mentions.clear();
+        } else {
+            self.mentions.retain(|jid| {
+                let token = format!("@{}", short(jid));
+                self.text.match_indices(&token).any(|(index, _)| {
+                    !self.text[index + token.len()..].starts_with(|c: char| c.is_ascii_digit())
+                })
+            });
+        }
+    }
+}
+
 struct Desktop {
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
     send: tokio::sync::mpsc::Sender<Value>,
     receive: mpsc::Receiver<Value>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -235,12 +271,20 @@ fn muted(text: impl Into<String>) -> RichText {
 }
 
 impl Desktop {
+    fn sending(&self) -> bool {
+        self.pending
+            .values()
+            .any(|(op, chat)| op == "send" && *chat == self.current)
+    }
+
     fn online(&self) -> bool {
         self.status["state"] == "online"
     }
     fn issue(&mut self, mut request: Value) {
-        if self.online() {
+        if self.online() || request["op"] == "reconnect" {
             request["generation"] = self.status["generation"].clone();
+            request["epoch"] = self.status["epoch"].clone();
+            request["deadline_ms"] = (whatsapp_rust::time::now_millis() + 100_000).into();
             request["expected_me"] = self.status["me"].clone();
         }
         let op = request["op"].as_str().unwrap().to_string();
@@ -303,6 +347,9 @@ impl Desktop {
                     }
                     "messages" => {
                         if self.current == chat
+                            && data["query"] == self.query
+                            && data["starred"] == self.starred
+                            && data["limit"] == self.count
                             && let Ok(items) = serde_json::from_value(data["messages"].clone())
                         {
                             self.items = items;
@@ -310,6 +357,7 @@ impl Desktop {
                     }
                     "send" => {
                         self.drafts.remove(&chat);
+                        self.notice.clear();
                         self.refresh = true;
                         if let Some(warning) = data["warning"].as_str() {
                             self.notice = warning.into();
@@ -331,6 +379,7 @@ impl Desktop {
                 continue;
             }
             match event["event"].as_str().unwrap_or_default() {
+                "warning" => self.notice = "本地历史或回执更新失败，请检查资料目录。".into(),
                 "status" => {
                     self.qr = event["qr"]
                         .as_str()
@@ -353,7 +402,7 @@ impl Desktop {
                     };
                     ctx.request_repaint_after(Duration::from_secs(5));
                 }
-                "message" if event["kind"] == "revoke" => {
+                "message" | "recall" if event["kind"] == "revoke" => {
                     if let Some(chat) = event["chat"].as_str() {
                         if chat == self.current {
                             self.previews.clear();
@@ -366,9 +415,19 @@ impl Desktop {
                     }
                     self.refresh = true;
                 }
+                "receipt" if event["chat"] != self.current => (),
                 "message" | "receipt" | "reaction" | "changed" | "history" => self.refresh = true,
                 _ => (),
             }
+        }
+        if self.qr.is_some()
+            && self.status["expires_at"].as_u64().unwrap_or_default()
+                <= whatsapp_rust::time::now_secs_u64()
+        {
+            self.qr = None;
+            self.status["state"] = "error".into();
+            self.status["qr"] = "".into();
+            self.status["error"] = "二维码已过期，请重新连接。".into();
         }
         if self.refresh
             && !self
@@ -607,7 +666,7 @@ impl Desktop {
                     .as_u64()
                     .unwrap_or_default()
                     .saturating_sub(whatsapp_rust::time::now_secs_u64());
-                ui.label(muted(format!("二维码将在 {left} 秒后刷新")));
+                ui.label(muted(format!("二维码将在 {left} 秒后过期")));
                 ui.ctx().request_repaint_after(Duration::from_secs(1));
             } else {
                 ui.heading(self.status_text());
@@ -625,7 +684,9 @@ impl Desktop {
                         ui.label(error);
                     }
                     ui.add_space(12.);
-                    if ui.add(primary("重新连接")).clicked() {
+                    if self.send.is_closed() {
+                        ui.label("客户端已停止，请关闭窗口后重新打开。");
+                    } else if ui.add(primary("重新连接")).clicked() {
                         self.issue(json!({"op":"reconnect"}));
                     }
                 }
@@ -744,6 +805,7 @@ impl Desktop {
     }
 
     fn timeline(&mut self, ui: &mut Ui) {
+        let sending = self.sending();
         let mut action = None;
         let mut reply = None;
         let mut preview = None;
@@ -802,6 +864,9 @@ impl Desktop {
                                         ui.add(egui::Image::new(texture).max_width(ui.available_width().min(310.)).max_height(260.));
                                     } else if matches!(m.kind.as_str(),"image"|"sticker") && ui.button("预览").clicked(){preview=Some(m.path.clone());}
                                     if ui.button("复制本地路径").clicked(){ui.ctx().copy_text(m.path.clone());}
+                                    if self.online() && ui.button("重新获取附件").clicked(){
+                                        action=Some(json!({"op":"download","message_id":m.message_id,"chat":m.chat}));
+                                    }
                                 }
                             }
                             if !m.text.is_empty() && m.kind!="reaction" {ui.add(Label::new(RichText::new(&m.text).size(15.5)).wrap().selectable(true));}
@@ -809,7 +874,7 @@ impl Desktop {
                             let stamp=DateTime::from_timestamp(m.timestamp,0).map(|t|t.with_timezone(&Local).format("%H:%M").to_string()).unwrap_or_default();
                             ui.horizontal(|ui|{
                                 ui.label(muted(format!("{}{}  {} {}",if m.starred {"★ "} else {""},m.reaction,stamp,receipt)));
-                                if ui.small_button("回复").clicked(){reply=Some((m.message_id.clone(),m.summary()));}
+                                if ui.add_enabled(!sending,Button::new("回复").small()).clicked(){reply=Some((m.message_id.clone(),m.summary()));}
                                 ui.menu_button("···",|ui|{
                                     if ui.button("复制内容").clicked(){ui.ctx().copy_text(m.text.clone());ui.close();}
                                     if ui.button(if m.starred{"取消星标"}else{"添加星标"}).clicked(){
@@ -853,16 +918,16 @@ impl Desktop {
 
     fn composer(&mut self, ui: &mut Ui) {
         let online = self.online();
-        let busy = self
-            .pending
-            .values()
-            .any(|(op, chat)| op == "send" && *chat == self.current);
+        let busy = self.sending();
         let mut action = None;
         let mut mention = false;
         ui.add_enabled_ui(!busy,|ui|{
             let draft=self.drafts.entry(self.current.clone()).or_default();
-            if let Some(file)=ui.input(|i|i.raw.dropped_files.first().and_then(|f|f.path.clone())){
-                draft.path=file.to_string_lossy().to_string();
+            if ui.input(|i| i.raw.dropped_files.len() > 1) {
+                self.notice = "一次只能选择一个附件，请重新拖放。".into();
+            } else if let Some(file)=ui.input(|i|i.raw.dropped_files.first().and_then(|f|f.path.clone())){
+                if busy { self.notice = "发送中，请在完成后拖放附件。".into(); }
+                else { draft.attach(&file); }
             }
             if let Some((_,caption))=&draft.reply {
                 let caption=caption.clone();
@@ -873,23 +938,24 @@ impl Desktop {
             }
             if !draft.mentions.is_empty() {
                 ui.horizontal_wrapped(|ui|{
-                    if ui.small_button("清除提及").clicked(){draft.mentions.clear();}
+                    if ui.small_button("清除提及").clicked(){draft.reconcile_mentions(true);}
                     for who in &draft.mentions{ui.label(muted(format!("@{}",short(who))));}
                 });
             }
             if !draft.path.is_empty() {
                 ui.horizontal(|ui|{
-                    if ui.small_button("移除附件").clicked(){draft.path.clear();}
+                    if ui.small_button("移除附件").clicked(){draft.path.clear();draft.document=false;}
                     ui.checkbox(&mut draft.document,"作为文件");
                     ui.add(Label::new(muted(Path::new(&draft.path).file_name().unwrap_or_default().to_string_lossy())).truncate());
                 });
             }
             ui.horizontal(|ui|{
-                if ui.button("附件").clicked() && let Some(path)=rfd::FileDialog::new().pick_file(){draft.path=path.to_string_lossy().into_owned();}
+                if ui.button("附件").clicked() && let Some(path)=rfd::FileDialog::new().pick_file(){draft.attach(&path);}
                 if self.current.ends_with("@g.us") && ui.add_enabled(online,Button::new("@")).clicked(){mention=true;}
                 let response=ui.add(TextEdit::multiline(&mut draft.text).desired_rows(2).margin(9).desired_width((ui.available_width()-94.).max(92.)).hint_text(if online {"输入消息，Shift+Enter 换行"}else{"当前离线，可先写草稿"}).return_key(KeyboardShortcut::new(Modifiers::SHIFT,Key::Enter)));
                 let enter=response.has_focus() && ui.input_mut(|i|i.consume_key(Modifiers::NONE,Key::Enter));
-                let ready=online&&(!draft.text.trim().is_empty()||!draft.path.is_empty());
+                if response.changed() {draft.reconcile_mentions(false);}
+                let ready=online&&!busy&&(!draft.text.trim().is_empty()||!draft.path.is_empty());
                 if ui.add_enabled(ready,primary(if busy{"发送中"}else{"发送"})).clicked() || (ready&&enter){
                     action=Some(json!({"op":"send","chat":self.current,"path":draft.path,"text":draft.text,
                         "kind":if draft.document{"document"}else{""},
@@ -955,7 +1021,10 @@ impl Desktop {
                             let jid = p["jid"].as_str().unwrap_or_default();
                             let name = p["name"].as_str().unwrap_or_else(|| short(jid));
                             ui.horizontal(|ui| {
-                                if ui.button("提及").clicked() {
+                                if ui
+                                    .add_enabled(!self.sending(), Button::new("提及"))
+                                    .clicked()
+                                {
                                     mention = Some(jid.to_string());
                                 }
                                 ui.label(name);
@@ -1062,9 +1131,33 @@ impl eframe::App for Desktop {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        let _ = self.send.blocking_send(json!({"id":"exit","op":"stop"}));
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draft_edits_cannot_retain_hidden_mentions_or_attachment_flags() {
+        let mut draft = Draft {
+            text: "@123 @1234 hello".into(),
+            mentions: vec!["123@lid".into(), "1234@lid".into()],
+            document: true,
+            ..Default::default()
+        };
+        draft.text = "@1234 hello".into();
+        draft.reconcile_mentions(false);
+        assert_eq!(draft.mentions, ["1234@lid"]);
+        draft.reconcile_mentions(true);
+        assert_eq!(draft.text, "hello");
+        draft.attach(Path::new("new.jpg"));
+        assert!(!draft.document);
     }
 }

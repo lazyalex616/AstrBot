@@ -2,6 +2,7 @@
 //! original protobuf for quotes/downloads, and chat preview together.
 use std::path::Path;
 
+use crate::content::without_quote;
 use anyhow::{Context, Result, ensure};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,7 @@ const MESSAGES: TableDefinition<(&str, i64, &str), &[u8]> = TableDefinition::new
 const TIMES: TableDefinition<(&str, &str), i64> = TableDefinition::new("times");
 const WIRE: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("wire");
 const ACCOUNT: TableDefinition<&str, &str> = TableDefinition::new("owner");
+const PENDING: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("pending_revokes");
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -20,6 +22,7 @@ pub struct Chat {
     pub name: String,
     pub preview: String,
     pub timestamp: i64,
+    pub latest: String,
     pub unread: usize,
     pub pinned: bool,
     pub archived: bool,
@@ -49,9 +52,33 @@ pub struct Message {
     pub starred: bool,
     pub reaction: String,
     pub path: String,
+    pub unread: Option<bool>,
 }
 
 impl Message {
+    fn can_revoke(&self, event: &Self, alternate: Option<&str>) -> bool {
+        self.kind != "revoke"
+            && self.from_me == event.from_me
+            && (event.from_me
+                || self.sender == event.sender
+                || Some(self.sender.as_str()) == alternate)
+            && (0..=72 * 3600).contains(&event.timestamp.saturating_sub(self.timestamp))
+    }
+
+    fn tombstone(&self) -> Self {
+        Self {
+            chat: self.chat.clone(),
+            message_id: self.message_id.clone(),
+            sender: self.sender.clone(),
+            timestamp: self.timestamp,
+            from_me: self.from_me,
+            is_group: self.is_group,
+            unread: Some(false),
+            kind: "revoke".into(),
+            ..Default::default()
+        }
+    }
+
     pub fn summary(&self) -> String {
         let body = if self.text.is_empty() {
             &self.filename
@@ -97,6 +124,7 @@ impl Store {
         tx.open_table(TIMES)?;
         tx.open_table(WIRE)?;
         tx.open_table(ACCOUNT)?;
+        tx.open_table(PENDING)?;
         tx.commit()?;
         Ok(Self(db))
     }
@@ -157,20 +185,63 @@ impl Store {
         Ok(())
     }
 
-    pub fn insert(&self, rows: &[(Message, Vec<u8>)], title: &str, unread: bool) -> Result<usize> {
+    pub fn owner(&self) -> Result<String> {
+        let tx = self.0.begin_read()?;
+        Ok(tx
+            .open_table(ACCOUNT)?
+            .get("pn")?
+            .context("Profile has no verified account")?
+            .value()
+            .to_owned())
+    }
+
+    pub fn insert(
+        &self,
+        rows: &[(Message, Vec<u8>)],
+        title: &str,
+        unread: bool,
+    ) -> Result<(usize, Vec<Message>)> {
         let tx = self.0.begin_write()?;
         let mut count = 0;
+        let mut recalls = Vec::new();
         {
             let mut chats = tx.open_table(CHATS)?;
             let mut messages = tx.open_table(MESSAGES)?;
             let mut times = tx.open_table(TIMES)?;
             let mut wire = tx.open_table(WIRE)?;
+            let mut pending = tx.open_table(PENDING)?;
             for (m, raw) in rows {
                 let addr = m.chat.as_str();
                 let id = m.message_id.as_str();
                 if id.is_empty() || times.get((addr, id))?.is_some() {
                     continue;
                 }
+                let mut item = m.clone();
+                let revoke = pending
+                    .remove((addr, id))?
+                    .map(|v| serde_json::from_slice::<(Message, Option<String>)>(v.value()))
+                    .transpose()?
+                    .filter(|(e, alt)| m.can_revoke(e, alt.as_deref()));
+                if let Some((event, _)) = revoke {
+                    recalls.push(event);
+                    item = m.tombstone();
+                    scrub_replies(&mut messages, &mut wire, addr, id)?;
+                } else {
+                    let target = (addr, m.reply_to.as_str());
+                    if !m.reply_to.is_empty()
+                        && times.get(target)?.is_some()
+                        && wire.get(target)?.is_none()
+                    {
+                        item.quote.clear();
+                        let clean = without_quote(&wa::Message::decode(&mut raw.as_slice())?);
+                        wire.insert((addr, id), clean.as_slice())?;
+                    } else {
+                        wire.insert((addr, id), raw.as_slice())?;
+                    }
+                    count += 1;
+                }
+                item.unread = Some(unread && !item.from_me && item.kind != "revoke");
+                let m = &item;
                 let mut chat: Chat = chats
                     .get(addr)?
                     .map(|v| serde_json::from_slice(v.value()))
@@ -186,22 +257,21 @@ impl Store {
                 {
                     chat.name = m.name.clone();
                 }
-                if m.timestamp >= chat.timestamp {
+                if (m.timestamp, id) >= (chat.timestamp, chat.latest.as_str()) {
                     chat.preview = m.summary();
                     chat.timestamp = m.timestamp;
+                    chat.latest = id.into();
                 }
-                if unread && !m.from_me {
+                if m.unread == Some(true) {
                     chat.unread += 1;
                 }
                 chats.insert(addr, serde_json::to_vec(&chat)?.as_slice())?;
                 messages.insert((addr, m.timestamp, id), serde_json::to_vec(m)?.as_slice())?;
                 times.insert((addr, id), m.timestamp)?;
-                wire.insert((addr, id), raw.as_slice())?;
-                count += 1;
             }
         }
         tx.commit()?;
-        Ok(count)
+        Ok((count, recalls))
     }
 
     pub fn chats(&self) -> Result<Vec<Chat>> {
@@ -221,6 +291,22 @@ impl Store {
         limit: usize,
         starred: bool,
     ) -> Result<Vec<Message>> {
+        self.select_messages(chat, query, limit, |m| !starred || m.starred)
+    }
+
+    pub fn unread(&self, chat: &str) -> Result<Vec<Message>> {
+        self.select_messages(chat, "", 100, |m| {
+            !m.from_me && m.kind != "revoke" && m.unread != Some(false)
+        })
+    }
+
+    fn select_messages(
+        &self,
+        chat: &str,
+        query: &str,
+        limit: usize,
+        keep: impl Fn(&Message) -> bool,
+    ) -> Result<Vec<Message>> {
         let table = self.0.begin_read()?.open_table(MESSAGES)?;
         let mut items = vec![];
         let needle = query.trim().to_lowercase();
@@ -229,7 +315,7 @@ impl Store {
             .rev()
         {
             let msg: Message = serde_json::from_slice(item?.1.value())?;
-            if starred && !msg.starred {
+            if !keep(&msg) {
                 continue;
             }
             if !needle.is_empty()
@@ -280,11 +366,46 @@ impl Store {
             let mut table = tx.open_table(MESSAGES)?;
             let mut m: Message =
                 serde_json::from_slice(table.get(key)?.context("Missing message")?.value())?;
+            if m.kind == "revoke" {
+                return Ok(false);
+            }
             change(&mut m);
             table.insert(key, serde_json::to_vec(&m)?.as_slice())?;
         }
         tx.commit()?;
         Ok(true)
+    }
+
+    pub fn mark_read(&self, chat: &str, ids: &[String]) -> Result<()> {
+        let tx = self.0.begin_write()?;
+        {
+            let times = tx.open_table(TIMES)?;
+            let mut messages = tx.open_table(MESSAGES)?;
+            let mut chats = tx.open_table(CHATS)?;
+            let Some(mut item) = chats
+                .get(chat)?
+                .map(|v| serde_json::from_slice::<Chat>(v.value()))
+                .transpose()?
+            else {
+                return Ok(());
+            };
+            for id in ids {
+                let Some(ts) = times.get((chat, id.as_str()))? else {
+                    continue;
+                };
+                let key = (chat, ts.value(), id.as_str());
+                let mut m: Message =
+                    serde_json::from_slice(messages.get(key)?.context("Missing message")?.value())?;
+                if !m.from_me && m.kind != "revoke" && m.unread != Some(false) {
+                    m.unread = Some(false);
+                    item.unread = item.unread.saturating_sub(1);
+                    messages.insert(key, serde_json::to_vec(&m)?.as_slice())?;
+                }
+            }
+            chats.insert(chat, serde_json::to_vec(&item)?.as_slice())?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Keep the original key as a tombstone so a later history transfer cannot
@@ -296,68 +417,38 @@ impl Store {
         let path;
         {
             let times = tx.open_table(TIMES)?;
-            let Some(ts) = times.get((chat, id))? else {
+            let ts = times.get((chat, id))?.map(|v| v.value());
+            drop(times);
+            let Some(ts) = ts else {
+                tx.open_table(PENDING)?.insert(
+                    (chat, id),
+                    serde_json::to_vec(&(event, alternate))?.as_slice(),
+                )?;
+                tx.commit()?;
                 return Ok(None);
             };
-            let key = (chat, ts.value(), id);
+            let key = (chat, ts, id);
             let mut table = tx.open_table(MESSAGES)?;
             let mut wire = tx.open_table(WIRE)?;
             let mut chats = tx.open_table(CHATS)?;
             let original: Message =
                 serde_json::from_slice(table.get(key)?.context("Missing original")?.value())?;
-            let elapsed = event.timestamp.saturating_sub(original.timestamp);
-            if original.kind == "revoke"
-                || original.from_me != event.from_me
-                || (!event.from_me
-                    && original.sender != event.sender
-                    && Some(original.sender.as_str()) != alternate)
-                || !(0..=72 * 3600).contains(&elapsed)
-            {
+            if !original.can_revoke(event, alternate) {
                 return Ok(None);
             }
+            let tombstone = original.tombstone();
             path = original.path;
-            let tombstone = Message {
-                chat: chat.into(),
-                message_id: id.into(),
-                sender: original.sender,
-                timestamp: original.timestamp,
-                from_me: original.from_me,
-                is_group: original.is_group,
-                kind: "revoke".into(),
-                ..Default::default()
-            };
             table.insert(key, serde_json::to_vec(&tombstone)?.as_slice())?;
             wire.remove((chat, id))?;
-            let mut matching = Vec::new();
-            for row in table.range((chat, i64::MIN, "")..(chat, i64::MAX, ""))? {
-                let reply: Message = serde_json::from_slice(row?.1.value())?;
-                if reply.reply_to == id {
-                    matching.push(reply);
-                }
-            }
-            for mut reply in matching {
-                let reply_id = reply.message_id.as_str();
-                reply.quote.clear();
-                table.insert(
-                    (chat, reply.timestamp, reply_id),
-                    serde_json::to_vec(&reply)?.as_slice(),
-                )?;
-                let mut body = wire
-                    .get((chat, reply_id))?
-                    .and_then(|v| wa::Message::decode(&mut v.value()).ok());
-                if let Some(msg) = body.take() {
-                    let mut base = msg.get_base_message().clone();
-                    if let Some(mut ctx) = base.context_info().cloned() {
-                        ctx.quoted_message = MessageField::none();
-                        base.set_context_info(ctx);
-                    }
-                    wire.insert((chat, reply_id), base.encode_to_vec().as_slice())?;
-                }
-            }
+            scrub_replies(&mut table, &mut wire, chat, id)?;
             let mut item: Chat =
                 serde_json::from_slice(chats.get(chat)?.context("Missing chat")?.value())?;
-            if item.timestamp == original.timestamp {
+            if item.latest == id || (item.latest.is_empty() && item.timestamp == original.timestamp)
+            {
                 item.preview = tombstone.summary();
+            }
+            if original.unread == Some(true) {
+                item.unread = item.unread.saturating_sub(1);
             }
             chats.insert(chat, serde_json::to_vec(&item)?.as_slice())?;
         }
@@ -381,4 +472,35 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+}
+
+fn scrub_replies(
+    table: &mut redb::Table<'_, (&str, i64, &str), &[u8]>,
+    wire: &mut redb::Table<'_, (&str, &str), &[u8]>,
+    chat: &str,
+    id: &str,
+) -> Result<()> {
+    let mut matching = Vec::new();
+    for row in table.range((chat, i64::MIN, "")..(chat, i64::MAX, ""))? {
+        let reply: Message = serde_json::from_slice(row?.1.value())?;
+        if reply.reply_to == id {
+            matching.push(reply);
+        }
+    }
+    for mut reply in matching {
+        let reply_id = reply.message_id.as_str();
+        reply.quote.clear();
+        table.insert(
+            (chat, reply.timestamp, reply_id),
+            serde_json::to_vec(&reply)?.as_slice(),
+        )?;
+        let body = wire
+            .get((chat, reply_id))?
+            .map(|v| wa::Message::decode(&mut v.value()))
+            .transpose()?;
+        if let Some(body) = body {
+            wire.insert((chat, reply_id), without_quote(&body).as_slice())?;
+        }
+    }
+    Ok(())
 }

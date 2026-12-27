@@ -1,6 +1,5 @@
 """Independent linked-device platform for AstrBot."""
 
-import asyncio
 import os
 
 from astrbot.api import star
@@ -23,7 +22,7 @@ class Main(star.Star):
     async def pairing(self):
         user = request.username
         if (
-            os.getenv("DEMO_MODE", "").lower() in {"true", "1", "t"}
+            os.getenv("DEMO_MODE", "").strip().lower() in {"true", "1", "t"}
             or not user
             or request.plugin_name != "astrbot_plugin_whatsapp_rust"
             or request.headers.get("sec-fetch-site") == "cross-site"
@@ -36,10 +35,10 @@ class Main(star.Star):
             for inst in self.context.platform_manager.get_insts()
             if isinstance(inst, WhatsAppAdapter)
         }
+        headers = {"Cache-Control": "no-store, private"}
         if request.method == "POST":
-            if (request.content_type or "").split(";")[
-                0
-            ].strip().lower() != "application/json":
+            mime = (request.content_type or "").partition(";")[0].strip().lower()
+            if mime != "application/json":
                 return error_response("JSON required", status_code=415)
             body = await request.json()
             device_id = body.get("id") if isinstance(body, dict) else None
@@ -47,28 +46,14 @@ class Main(star.Star):
                 return error_response("Unknown instance", status_code=404)
             instance = adapters[device_id]
             try:
-                async with asyncio.timeout(12):
-                    if (
-                        not instance.process or instance.process.returncode is not None
-                    ) and instance.connection["state"] in {
-                        "offline",
-                        "error",
-                        "unavailable",
-                    }:
-                        await self.context.platform_manager.reload(instance.config)
-                        return json_response(
-                            {"status": "ok", "data": {}},
-                            headers={"Cache-Control": "no-store"},
-                        )
-                    await instance.reconnect()
+                await instance.recover(self.context.platform_manager)
             except (RuntimeError, OSError, TimeoutError):
                 return error_response(
                     "Refresh and check the device status.", status_code=503
                 )
+            return json_response({"status": "ok", "data": {}}, headers=headers)
         states = {name: inst.pairing_state() for name, inst in adapters.items()}
-        return json_response(
-            {"status": "ok", "data": states}, headers={"Cache-Control": "no-store"}
-        )
+        return json_response({"status": "ok", "data": states}, headers=headers)
 
     async def terminate(self):
         self.context.registered_web_apis[:] = [
