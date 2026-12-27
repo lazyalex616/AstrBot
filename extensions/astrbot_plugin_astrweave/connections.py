@@ -647,7 +647,9 @@ async def status(state, user, *, google_owner=None, kind=None):
     if kind is not None:
         for channel, item in out.items():
             if channel != kind:
-                out[channel] = {k: item[k] for k in ("state", "stage") if k in item}
+                out[channel] = {
+                    k: item[k] for k in ("state", "stage", "reason") if k in item
+                }
     return ok(out)
 
 

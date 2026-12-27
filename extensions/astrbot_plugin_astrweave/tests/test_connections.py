@@ -647,6 +647,9 @@ async def test_other_connectors_remain_independent(monkeypatch):
     summary = (await c.status(state, "owner", kind="summary"))["data"]
     assert summary["wechat"]["state"] == "error"
     assert summary["chatgpt"] == {"state": "pending"}
+    monkeypatch.setattr(c,"_wechat",AsyncMock(return_value={"state":"error", "reason":"needs_review", "qr":"fixture-qr"}))
+    view=(await c.status(state,"owner",kind="summary"))["data"]["wechat"]
+    assert view == {"state":"error", "reason":"needs_review"}
     assert (await c.status(state, "owner", kind="chatgpt"))["data"]["chatgpt"][
         "url"
     ] == "fixture-link"

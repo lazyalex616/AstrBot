@@ -296,44 +296,46 @@ class AssistantAPI:
         context = self.context
         from ..images import image_generator
 
-        providers = []
+        skills = await asyncio.to_thread(SkillManager().list_skills, active_only=True)
+        tools = context.get_llm_tool_manager().get_full_tool_set().tools
+        capabilities = {
+            "skills": {s.name for s in skills if s.local_exists},
+            "tools": {t.name for t in tools if t.active and not t.is_background_task},
+        }
+        providers = {}
         for provider in context.get_all_providers():
             meta = provider.meta()
-            kind = getattr(meta, "type", "")
-            providers.append(
-                {
-                    "id": meta.id,
-                    "type": kind,
-                    "model": getattr(meta, "model", ""),
-                    "drawing": callable(image_generator(provider)),
-                }
-            )
-        skills = await asyncio.to_thread(SkillManager().list_skills, active_only=True)
+            providers[meta.id] = {
+                "id": meta.id,
+                "type": getattr(meta, "type", ""),
+                "model": getattr(meta, "model", ""),
+                "drawing": callable(image_generator(provider)),
+            }
         if update is not None:
             if update.revision != state.settings.revision:
                 raise ConflictError
-            available = {p["id"]: p for p in providers}
             for rule in update.rules:
                 if "enabled" not in rule.model_fields_set:
-                    return error_response(
-                        "Specify enabled for each rule", status_code=422
-                    )
+                    raise ApiError("Specify enabled for each rule", 422)
                 if not rule.enabled:
                     continue
                 old = state.settings.match(rule.platform_id, rule.session_id)
                 if old == rule and (state.settings.enabled or not update.enabled):
                     continue
-                if rule.provider_id and (
-                    rule.provider_id not in available
-                    or (rule.drawing and not available[rule.provider_id]["drawing"])
+                if any(
+                    set(getattr(rule, key)) - names
+                    for key, names in capabilities.items()
                 ):
-                    return error_response(
-                        "Provider or drawing unavailable", status_code=422
-                    )
+                    raise ApiError("Skill or tool unavailable", 422)
+                if rule.provider_id and (
+                    rule.provider_id not in providers
+                    or (rule.drawing and not providers[rule.provider_id]["drawing"])
+                ):
+                    raise ApiError("Provider or drawing unavailable", 422)
                 if rule.persona_id and not context.persona_manager.get_persona_v3_by_id(
                     rule.persona_id
                 ):
-                    return error_response("Persona unavailable", status_code=422)
+                    raise ApiError("Persona unavailable", 422)
         payload = {
             "platforms": sorted(
                 {
@@ -342,19 +344,12 @@ class AssistantAPI:
                     if p.meta().id
                 }
             ),
-            "providers": sorted({p["id"] for p in providers}),
-            "provider_details": providers,
+            "providers": sorted(providers),
+            "provider_details": list(providers.values()),
             "personas": sorted(
                 {p["name"] for p in context.persona_manager.personas_v3}
             ),
-            "skills": sorted({s.name for s in skills if s.local_exists}),
-            "tools": sorted(
-                {
-                    t.name
-                    for t in context.get_llm_tool_manager().get_full_tool_set().tools
-                    if t.active and not t.is_background_task
-                }
-            ),
+            **{key: sorted(names) for key, names in capabilities.items()},
             "defaults": Rule(platform_id="_", session_id="_", enabled=False).model_dump(
                 exclude={"platform_id", "session_id", "provider_id"}
             ),

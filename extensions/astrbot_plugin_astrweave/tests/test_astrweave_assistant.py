@@ -381,6 +381,8 @@ async def test_authenticated_settings_reject_stale_writers_and_hide_credentials(
             state.settings.model_dump(), rules=[{"platform_id": "p", "session_id": "*"}]
         )
         assert (await client.post(url, json=incomplete)).status_code == 422
+        incomplete["rules"][0].update(enabled=True,tools=["missing"])
+        assert (await client.post(url, json=incomplete)).status_code == 422
         sample = {
             "rule": {
                 "platform_id": "offline",
@@ -989,3 +991,26 @@ async def test_fragment_cancel_and_recall(assistant, monkeypatch, withdraw):
     assert state.recalled(room, "b") is withdraw
     first.send.assert_awaited_once()
     assert "must not reach provider" not in str(provider.calls)
+
+
+@pytest.mark.asyncio
+async def test_delay_media_until_trigger_and_pass_group_audio(assistant,monkeypatch):
+    from astrbot.core.message.components import Record
+    from astrbot_plugin_astrweave.astrweave.turn import Turn
+    state,_,context=assistant
+    configure(state)
+    ambient=incoming("ambient",text="chat",parts=[Plain("chat")])
+    ambient.load_media=AsyncMock()
+    await handle_event(context,state,ambient)
+    ambient.load_media.assert_not_awaited()
+    event=incoming("record",text="",parts=[At(qq="bot")])
+    async def load():
+        event.message_obj.message.append(Record(file="sample"))
+    event.load_media=load
+    monkeypatch.setattr(Record,"convert_to_file_path",AsyncMock(return_value="sample.ogg"))
+    answer=AsyncMock(return_value="heard")
+    monkeypatch.setattr(Turn,"_answer",answer)
+    await handle_event(context,state,event)
+    assert answer.await_args.args[-1]==["sample.ogg"]
+    assert event.get_extra("_aw_origins")==("record",)
+    event.send.assert_awaited_once()

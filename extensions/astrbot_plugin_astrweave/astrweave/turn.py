@@ -455,10 +455,6 @@ class Turn(BaseAgentRunHooks):
         """Handle one claimed message and send a single native message chain."""
         self._guard()
         event = self.event
-        for item in self.fragments:
-            if load := getattr(item, "load_media", None):
-                await load()
-                self._guard()
         parts = [p for item in self.fragments for p in item.get_messages()]
         quote = next((m for m in reversed(parts) if isinstance(m, Reply)), None)
 
@@ -505,7 +501,12 @@ class Turn(BaseAgentRunHooks):
         )
         self.explicit = trigger in {"private", "mentioned", "quoted"}
         self.direct = direct = self.explicit or trigger == "keyword"
-        if not text and not any(isinstance(p, (Image, Record)) for p in parts):
+        pending_media = [item for item in self.fragments if hasattr(item, "load_media")]
+        if (
+            not text
+            and not pending_media
+            and not any(isinstance(p, (Image, Record)) for p in parts)
+        ):
             return
         if not direct and self.rule.mode == "mention" and not self.rule.context_limit:
             return
@@ -550,7 +551,7 @@ class Turn(BaseAgentRunHooks):
                 ),
                 fragment,
             )
-        media = list(parts)
+        quoted_media = []
         if quote and (
             str(quote.sender_id) == self.room.account
             or self.rule.admits(str(quote.sender_id))
@@ -567,14 +568,21 @@ class Turn(BaseAgentRunHooks):
             quoted_media = [
                 part for part in quote.chain or [] if isinstance(part, (Image, Record))
             ]
-            if quoted_media:
-                media = quoted_media
         prompt = json.dumps(summary, ensure_ascii=False)
         if not direct and (
             self.rule.mode == "mention" or not await self._consider(prompt, history)
         ):
             return
         self._guard()
+        if not quoted_media:
+            for item in pending_media:
+                await item.load_media()
+                self._guard()
+        media = quoted_media or [
+            p for item in self.fragments for p in item.get_messages()
+        ]
+        if not text and not any(isinstance(p, (Image, Record)) for p in media):
+            return
         audio = []
         for part in media:
             if isinstance(part, Image) and len(self.images) < 4:
