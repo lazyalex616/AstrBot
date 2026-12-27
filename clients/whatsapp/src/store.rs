@@ -43,6 +43,7 @@ pub struct Message {
     pub mentioned_me: bool,
     pub reply_to: String,
     pub reply_sender: String,
+    pub reply_to_me: bool,
     pub quote: String,
     pub receipt: String,
     pub starred: bool,
@@ -98,6 +99,44 @@ impl Store {
         tx.open_table(ACCOUNT)?;
         tx.commit()?;
         Ok(Self(db))
+    }
+
+    /// Remember a confirmed unlink across restarts. A network interruption or
+    /// exhausted QR timer must never select a different device database.
+    pub fn unlinked(&self) -> Result<()> {
+        let tx = self.0.begin_write()?;
+        tx.open_table(ACCOUNT)?.insert("unlinked", "yes")?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Generation zero is the original installation. Reserve a fresh device
+    /// filename only after explicit re-pairing and keep all prior databases.
+    pub fn device_file(&self, reconnect: bool) -> Result<Option<String>> {
+        let tx = self.0.begin_write()?;
+        let mut n;
+        {
+            let mut table = tx.open_table(ACCOUNT)?;
+            n = table
+                .get("device")?
+                .map(|v| v.value().parse::<u64>())
+                .transpose()?
+                .unwrap_or_default();
+            if table.get("unlinked")?.is_some() {
+                if !reconnect {
+                    return Ok(None);
+                }
+                n = n.checked_add(1).context("Device generation exhausted")?;
+                table.insert("device", n.to_string().as_str())?;
+                table.remove("unlinked")?;
+            }
+        }
+        tx.commit()?;
+        Ok(Some(if n == 0 {
+            "device.sqlite3".into()
+        } else {
+            format!("device-{n}.sqlite3")
+        }))
     }
 
     pub fn bind(&self, me: &str) -> Result<()> {

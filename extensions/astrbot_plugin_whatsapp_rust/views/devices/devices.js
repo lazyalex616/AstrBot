@@ -33,6 +33,29 @@ async function refresh() {
       state.textContent = t(...(labels[info.state] || labels.unavailable));
       title.append(name, state);
       row.append(title);
+      if (['offline', 'error', 'logged_out'].includes(info.state)) {
+        const retry = document.createElement('button');
+        retry.type = 'button';
+        retry.textContent = info.state === 'logged_out'
+          ? t('重新关联原账号', 'Link original account again') : t('重新连接', 'Reconnect');
+        if (info.reason === 'expired') state.textContent = t('二维码已过期', 'Code expired');
+        retry.style.marginTop = '12px';
+        retry.onclick = async () => {
+          if (busy) return;
+          clearTimeout(timer);
+          busy = button.disabled = retry.disabled = true;
+          try {
+            await bridge.apiPost('status', {id});
+            hint.textContent = t('正在重新连接…', 'Reconnecting…');
+          } catch {
+            hint.textContent = t('未确认连接结果，请刷新查看。', 'Refresh to check the connection.');
+          } finally {
+            busy = button.disabled = false;
+            timer = setTimeout(refresh, 1500);
+          }
+        };
+        row.append(retry);
+      }
       if (info.state === 'connecting') delay = 3000;
       if (info.state === 'qr' && info.qr?.startsWith('data:image/png;base64,')) {
         const img = document.createElement('img');
@@ -47,7 +70,7 @@ async function refresh() {
     hint.textContent = !states.length
       ? t('在「机器人」中添加并启用 WhatsApp，再刷新此页。', 'Add and enable WhatsApp under Platforms, then refresh this page.')
       : scan ? t('在手机 WhatsApp 中打开「已关联设备 → 关联设备」，扫描下方二维码。', 'Open WhatsApp on your phone, then Linked devices → Link a device. Scan the code below.')
-        : t('在「机器人」中管理账号。离线时可停用后重新启用该实例。', 'Manage accounts under Platforms. To reconnect an offline instance, disable and re-enable it.');
+        : t('在「机器人」中管理账号。每个实例只关联一个账号。', 'Manage accounts under Platforms. Use a separate instance for each account.');
     list.replaceChildren(...entries);
   } catch {
     list.replaceChildren();

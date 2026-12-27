@@ -239,6 +239,10 @@ impl Desktop {
         self.status["state"] == "online"
     }
     fn issue(&mut self, mut request: Value) {
+        if self.online() {
+            request["generation"] = self.status["generation"].clone();
+            request["expected_me"] = self.status["me"].clone();
+        }
         let op = request["op"].as_str().unwrap().to_string();
         let chat = request["chat"].as_str().unwrap_or_default().to_string();
         if matches!(

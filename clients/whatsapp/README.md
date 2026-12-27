@@ -16,6 +16,8 @@ Pair through WhatsApp's **Linked devices** screen on the phone. Click the accoun
 
 Use a separate profile for each account and running process. The default location is the platform's application data directory. An explicit `--data-dir DIR` overrides the profile. Protect the entire directory. The SQLite database holds device credentials, the redb index contains readable chat history and original message data, and the media directory holds downloaded files. The client never launches received files automatically.
 
+When the last QR code expires, choose **Reconnect** to request a fresh series. After the phone explicitly removes a linked device, the client remembers the unlink even across restarts. Choose **Reconnect** to link the same account again. The new device uses another SQLite file. Earlier credentials and the account's local history stay in the profile. A normal connection outage reuses the original credentials. For a different phone number, choose a different profile.
+
 ## Local adapter
 
 The headless build bundles SQLite and omits GUI dependencies.
@@ -31,8 +33,8 @@ Each request occupies a single UTF-8 JSON line of up to 1 MiB with a unique stri
 
 | Operation | Input and behavior |
 | --- | --- |
-| `status` | Returns `state`, `me`, `lid`, `qr`, `error` and, for expiring codes, `expires_at`. |
-| `chats` | Returns `data.chats` with previews, unread counts and flags. |
+| `status` | Returns `state`, `generation`, `me`, `lid`, `qr`, `error` and `expires_at`. Discard an expired QR even if no replacement has arrived. |
+| `chats` | Returns `data.chats` with previews, unread counts and flags. Omit `limit` for the full list. An explicit limit is capped at 100. |
 | `messages` | Requires `chat`. Optional `query`, `starred` and `limit` (1–2000). Returns recent matches in chronological order. |
 | `send` | Requires `chat` and `text` or an absolute `path`. Accepts `reply_to`, an array of JIDs in `mentions`, and `kind` of image, video, audio or document. Returns `data.message_id`. Send captioned audio as a document. |
 | `download` | Requires `chat` and `message_id`. Returns `data.path` under the profile. Uploads and downloads are limited to 64 MiB each. |
@@ -40,9 +42,11 @@ Each request occupies a single UTF-8 JSON line of up to 1 MiB with a unique stri
 | `read` | Requires `chat`. Targets `message_id` or the latest 100 messages and clears the local chat counter. |
 | `groups`, `members` | Refresh the group list or get membership for a group `chat`. |
 | `pin`, `archive`, `star`, `typing` | Require `chat` and a boolean `enabled`. Star also requires `message_id`. |
-| `reconnect`, `stop` | Restart transport or close gracefully. Wait for process exit before reusing the profile. EOF also closes the client. |
+| `reconnect`, `stop` | Restart transport or close gracefully. Wait for process exit before reusing the profile. EOF, SIGINT and Unix SIGTERM also close the client. |
 
-Use numeric JIDs ending in `@s.whatsapp.net`, linked identities ending in `@lid`, or groups ending in `@g.us`. Only route live `message` events into the assistant and skip `from_me`. Messages include `chat`, `sender`, `name`, `is_group`, `message_id`, `timestamp`, `kind`, `text`, `filename`, `mime`, `mentions`, `mentioned_me`, `reply_to` and `reply_sender`. Separate events report status, history progress, changes, reactions, typing and receipts. Verify delivery before retrying a timed-out send.
+Use numeric JIDs ending in `@s.whatsapp.net`, linked identities ending in `@lid`, or groups ending in `@g.us`. Only route live `message` events into the assistant and skip `from_me`. Messages include `chat`, `sender`, `name`, `is_group`, `message_id`, `timestamp`, `kind`, `text`, `filename`, `mime`, `mentions`, `mentioned_me`, `reply_to`, `reply_sender` and `reply_to_me`. Separate events report status, history progress, changes, reactions, typing and receipts. Verify delivery before retrying a timed-out send.
+
+Each child starts at generation 1. An explicit reconnect announces the next generation, and only an authenticated online session publishes live messages. Track the child process, `me` and `generation`. Drop queued work when the child changes or goes offline. Pass the original message's `me` as `expected_me` and its `generation` as `generation` on sends and downloads. These optional checks reject work for a different account or a previous connection. When restarting after a confirmed unlink, wait for a deliberate `reconnect` request. The acknowledgement means the request was accepted. Wait for a new `qr` or `online` event before proceeding.
 
 ## Verification and limits
 

@@ -32,6 +32,23 @@ struct Request {
     limit: Option<usize>,
     enabled: bool,
     starred: bool,
+    expected_me: Option<String>,
+    generation: Option<u64>,
+}
+
+impl Request {
+    fn check_identity(&self, status: &Value, actual: &str) -> Result<()> {
+        ensure!(
+            status["state"] == "online" && !actual.is_empty() && status["me"] == actual,
+            "Account is not connected"
+        );
+        ensure!(
+            self.expected_me.as_deref().is_none_or(|me| me == actual)
+                && self.generation.is_none_or(|n| status["generation"] == n),
+            "Account or connection changed. Review the destination before retrying"
+        );
+        Ok(())
+    }
 }
 
 pub type Output = Arc<dyn Fn(Value) + Send + Sync>;
@@ -43,19 +60,60 @@ struct Session {
 }
 
 impl Session {
-    fn set_state(&self, state: &str, client: &Client, qr: &str, ttl: u64, error: &str) {
-        let me = client
-            .pn()
-            .map(|p| p.to_non_ad_string())
-            .unwrap_or_default();
-        let lid = client
-            .lid()
-            .map(|p| p.to_non_ad_string())
-            .unwrap_or_default();
-        let event = json!({"event":"status","state":state,"me":me,"lid":lid,"qr":qr,
-            "expires_at":if ttl>0 { time::now_secs_u64()+ttl } else { 0 },"error":error});
+    fn begin(&self, state: &str, generation: u64) {
+        let event = json!({"event":"status","state":state,"generation":generation,"me":"","lid":"","qr":"","error":"","expires_at":0});
         *self.status.lock().unwrap() = event.clone();
         (self.emit)(event);
+    }
+
+    fn set_state(
+        &self,
+        generation: u64,
+        state: &str,
+        client: &Client,
+        qr: &str,
+        ttl: u64,
+        error: &str,
+    ) {
+        let mut current = self.status.lock().unwrap();
+        if current["generation"] != generation || current["state"] == "logged_out" {
+            return;
+        }
+        let address = |jid: Option<Jid>| {
+            jid.filter(|_| state == "online")
+                .map(|j| j.to_non_ad_string())
+                .unwrap_or_default()
+        };
+        let event = json!({"event":"status","state":state,"me":address(client.pn()),"lid":address(client.lid()),"qr":qr,
+            "generation":current["generation"],"expires_at":if ttl>0 { time::now_secs_u64()+ttl } else { 0 },"error":error});
+        *current = event.clone();
+        (self.emit)(event);
+    }
+
+    fn expire_qr(&self, now: u64) {
+        let mut status = self.status.lock().unwrap();
+        if status["state"] == "qr"
+            && status["expires_at"]
+                .as_u64()
+                .is_some_and(|deadline| deadline <= now)
+        {
+            status["qr"] = "".into();
+            status["state"] = "error".into();
+            status["error"] = "QR code expired. Reconnect to request a new code".into();
+            (self.emit)(status.clone());
+        }
+    }
+
+    fn emit_message(&self, message: &Message) -> Result<()> {
+        let status = self.status.lock().unwrap();
+        if status["state"] == "online" {
+            let mut event = serde_json::to_value(message)?;
+            event["event"] = "message".into();
+            event["me"] = status["me"].clone();
+            event["generation"] = status["generation"].clone();
+            (self.emit)(event);
+        }
+        Ok(())
     }
 
     fn publish(&self, row: (Message, Vec<u8>), live: bool) -> Result<()> {
@@ -71,9 +129,7 @@ impl Session {
                 json!({"event":"reaction","chat":m.chat,"sender":m.sender,"message_id":m.reply_to,"text":m.text}),
             );
         } else if live {
-            let mut event = serde_json::to_value(m)?;
-            event["event"] = "message".into();
-            (self.emit)(event);
+            self.emit_message(m)?;
         } else {
             (self.emit)(json!({"event":"changed","chat":m.chat}));
         }
@@ -117,55 +173,113 @@ impl Session {
             }
         }
         if live {
-            let mut event = serde_json::to_value(message)?;
-            event["event"] = "message".into();
-            (self.emit)(event);
+            self.emit_message(&message)?;
         } else {
             (self.emit)(json!({"event":"changed","chat":message.chat}));
         }
         Ok(())
     }
 
-    fn event(&self, event: &Event, client: &Client) -> Result<()> {
+    fn event(&self, generation: u64, event: &Event, client: &Client) -> Result<()> {
         let own = [client.pn(), client.lid()]
             .into_iter()
             .flatten()
             .map(|j| j.to_non_ad_string())
             .collect::<Vec<_>>();
-        let me = own.first().cloned().unwrap_or_default();
+        let me = client
+            .pn()
+            .map(|j| j.to_non_ad_string())
+            .unwrap_or_default();
+        if self.status.lock().unwrap()["state"] == "logged_out" {
+            return Ok(());
+        }
         match event {
             Event::Connected(_) => {
                 self.db.bind(&me)?;
-                self.set_state("online", client, "", 0, "");
+                self.set_state(generation, "online", client, "", 0, "");
             }
             Event::PairingQrCode(q) => {
-                self.set_state("qr", client, &q.code, q.timeout.as_secs(), "")
+                self.set_state(generation, "qr", client, &q.code, q.timeout.as_secs(), "")
             }
-            Event::PairSuccess(_) => self.set_state("connecting", client, "", 0, ""),
-            Event::LoggedOut(_) => {
-                self.set_state("logged_out", client, "", 0, "Device was unlinked")
+            Event::PairSuccess(_) => self.set_state(generation, "connecting", client, "", 0, ""),
+            Event::LoggedOut(info) => {
+                use whatsapp_rust::wacore::types::events::ConnectFailureReason;
+                if info.reason == ConnectFailureReason::LoggedOut {
+                    self.db.unlinked()?;
+                    self.set_state(
+                        generation,
+                        "logged_out",
+                        client,
+                        "",
+                        0,
+                        "Device was unlinked. Reconnect to pair the same account",
+                    );
+                } else {
+                    self.set_state(
+                        generation,
+                        "error",
+                        client,
+                        "",
+                        0,
+                        "Login refused. Check the account on the phone",
+                    );
+                }
             }
+            Event::TemporaryBan(_) => self.set_state(
+                generation,
+                "error",
+                client,
+                "",
+                0,
+                "Account is temporarily unavailable",
+            ),
             Event::PairingQrCodesExhausted(_) => self.set_state(
+                generation,
                 "error",
                 client,
                 "",
                 0,
                 "QR code expired. Reconnect to request a new code",
             ),
-            Event::PairError(_) => self.set_state("error", client, "", 0, "Pairing failed"),
-            Event::ClientOutdated(_) => {
-                self.set_state("error", client, "", 0, "Protocol update required")
+            Event::PairError(_) => {
+                self.set_state(generation, "error", client, "", 0, "Pairing failed")
             }
-            Event::StreamReplaced(_) => {
-                self.set_state("error", client, "", 0, "Another session took over")
-            }
+            Event::ClientOutdated(_) => self.set_state(
+                generation,
+                "error",
+                client,
+                "",
+                0,
+                "Protocol update required",
+            ),
+            Event::StreamReplaced(_) => self.set_state(
+                generation,
+                "error",
+                client,
+                "",
+                0,
+                "Another session took over",
+            ),
             Event::Disconnected(_) | Event::ConnectFailure(_) => {
                 let current = self.status.lock().unwrap().clone();
                 if current["state"] != "logged_out" && current["state"] != "error" {
-                    self.set_state("offline", client, "", 0, "Connection unavailable");
+                    self.set_state(
+                        generation,
+                        "offline",
+                        client,
+                        "",
+                        0,
+                        "Connection unavailable",
+                    );
                 }
             }
             Event::Messages(batch) => {
+                let state = self.status.lock().unwrap().clone();
+                if me.is_empty() {
+                    return Ok(());
+                }
+                let online =
+                    state["state"] == "online" && state["me"] == me && client.is_logged_in();
                 self.db.bind(&me)?;
                 for entry in batch.iter() {
                     if entry.ephemeral_expiration.unwrap_or(0) > 0 || entry.edit_origin.is_some() {
@@ -181,7 +295,7 @@ impl Session {
                         timestamp: i.timestamp.as_secs(),
                         ..Default::default()
                     };
-                    let live = !i.is_offline && batch.origin == BatchOrigin::Live;
+                    let live = online && !i.is_offline && batch.origin == BatchOrigin::Live;
                     if entry.message.protocol_message.is_set() {
                         let alternate = i.source.sender_alt.as_ref().map(|j| j.to_non_ad_string());
                         self.revoke(m, &entry.message, alternate.as_deref(), live)?;
@@ -191,6 +305,9 @@ impl Session {
                 }
             }
             Event::HistorySync(sync) => {
+                if me.is_empty() {
+                    return Ok(());
+                }
                 self.db.bind(&me)?;
                 let mut stream = sync.stream();
                 while let Some(conversation) = stream.next_conversation()? {
@@ -244,6 +361,9 @@ impl Session {
                 (self.emit)(json!({"event":"history","progress":sync.progress()}));
             }
             Event::Receipt(r) => {
+                if self.status.lock().unwrap()["me"] != me || me.is_empty() {
+                    return Ok(());
+                }
                 let state = match r.r#type {
                     ReceiptType::Read | ReceiptType::Played => "read",
                     ReceiptType::Delivered => "delivered",
@@ -262,10 +382,12 @@ impl Session {
                     }
                 }
             }
-            Event::ChatPresence(p) => (self.emit)(
-                json!({"event":"typing","chat":p.source.chat.to_non_ad_string(),
+            Event::ChatPresence(p) if !me.is_empty() && self.status.lock().unwrap()["me"] == me => {
+                (self.emit)(
+                    json!({"event":"typing","chat":p.source.chat.to_non_ad_string(),
                 "sender":p.source.sender.to_non_ad_string(),"state":format!("{:?}",p.state)}),
-            ),
+                )
+            }
             _ => {}
         }
         Ok(())
@@ -278,7 +400,13 @@ impl Session {
         let status = self.status.lock().unwrap().clone();
         match op {
             "status" => return Ok(status),
-            "chats" => return Ok(json!({"chats":self.db.chats()?})),
+            "chats" => {
+                let mut chats = self.db.chats()?;
+                if let Some(limit) = req.limit {
+                    chats.truncate(limit.min(100));
+                }
+                return Ok(json!({"chats":chats}));
+            }
             "messages" => {
                 address(chat)?;
                 return Ok(
@@ -311,6 +439,8 @@ impl Session {
             status["state"] == "online" && client.is_logged_in(),
             "Account is not connected"
         );
+        let actual = client.pn().context("Missing identity")?.to_non_ad_string();
+        req.check_identity(&status, &actual)?;
         let me = status["me"].as_str().context("Missing identity")?;
         self.db.bind(me)?;
         if op == "groups" {
@@ -329,6 +459,13 @@ impl Session {
             "send" => {
                 let ctx = quote(&self.db, &jid, &req.reply_to, &req.mentions)?;
                 let msg = prepare(client, &req.text, &req.path, &req.kind, ctx).await?;
+                // A media upload can outlive a network transition.
+                let current = client.pn().context("Missing identity")?.to_non_ad_string();
+                req.check_identity(&self.status.lock().unwrap(), &current)?;
+                ensure!(
+                    client.is_logged_in() && current == me,
+                    "Account is not connected"
+                );
                 let sent = client.send_message(jid, msg).await?;
                 let sent_id = sent.message_id.to_string();
                 let m = Message {
@@ -435,22 +572,45 @@ pub async fn run(
             "Use a private profile directory without group or world write access"
         );
     }
-    let initial = json!({"event":"status","state":if offline {"offline"} else {"connecting"},"qr":"","me":"","lid":"","error":""});
-    emit(initial.clone());
+    // Arm both SIGINT and SIGTERM before announcing readiness, and keep the
+    // same listener alive while uploads, downloads and reconnects are pending.
+    let signal = shutdown_signal();
+    tokio::pin!(signal);
+    tokio::select! {
+        biased;
+        _=&mut signal=>return Ok(()),
+        _=std::future::ready(())=>{}
+    }
     let session = Arc::new(Session {
         db: Store::open(&dir)?,
         dir,
-        status: Mutex::new(initial),
+        status: Mutex::new(Value::Null),
         emit: emit.clone(),
     });
+    let mut generation = 1_u64;
+    let mut clock = tokio::time::interval(Duration::from_secs(1));
+    clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        let handle = if offline {
+        let device = if offline {
             None
         } else {
+            session.db.device_file(generation > 1)?
+        };
+        let state = if offline {
+            "offline"
+        } else if device.is_none() {
+            "logged_out"
+        } else {
+            "connecting"
+        };
+        if generation == 1 {
+            session.begin(state, generation);
+        }
+        let handle = if let Some(filename) = device {
             let storage = SqliteStore::open(
                 session
                     .dir
-                    .join("device.sqlite3")
+                    .join(filename)
                     .to_str()
                     .context("Invalid profile path")?,
             )
@@ -463,8 +623,11 @@ pub async fn run(
                     let app = handler.clone();
                     async move {
                         let _ = tokio::task::spawn_blocking(move || {
-                            if let Err(e) = app.event(&event, &client) {
-                                app.set_state("error", &client, "", 0, &e.to_string());
+                            if app.status.lock().unwrap()["generation"] != generation {
+                                return;
+                            }
+                            if let Err(e) = app.event(generation, &event, &client) {
+                                app.set_state(generation, "error", &client, "", 0, &e.to_string());
                             }
                         })
                         .await;
@@ -472,16 +635,17 @@ pub async fn run(
                 })
                 .build()
                 .await?;
-            let client = bot.client();
-            session.set_state("connecting", &client, "", 0, "");
             Some(bot.spawn())
+        } else {
+            None
         };
         let client = handle.as_ref().map(BotHandle::client);
         let reconnect = loop {
             let command = tokio::select! {
-                command = rx.recv() => match command {Some(c)=>c,None=>break false},
-                _ = tokio::signal::ctrl_c() => break false,
-                else => break false,
+                biased;
+                _=&mut signal=>break false,
+                _=clock.tick()=>{session.expire_qr(time::now_secs_u64());continue;},
+                command=rx.recv()=>match command {Some(c)=>c,None=>break false},
             };
             let id = command["id"].clone();
             if !id.is_string() {
@@ -496,19 +660,23 @@ pub async fn run(
                         );
                         continue;
                     }
+                    if r.op == "reconnect" {
+                        session.begin(
+                            "connecting",
+                            generation
+                                .checked_add(1)
+                                .context("Connection generation exhausted")?,
+                        );
+                    }
                     emit(json!({"id":id,"ok":true,"data":{}}));
                     break r.op == "reconnect";
                 }
-                Ok(r) => match tokio::time::timeout(
-                    Duration::from_secs(100),
-                    Box::pin(session.request(r, client.as_ref())),
-                )
-                .await
-                {
-                    Ok(result) => result,
-                    Err(_) => Err(anyhow::anyhow!(
-                        "Operation timed out. Verify delivery before retrying"
-                    )),
+                Ok(r) => tokio::select! {
+                    biased;
+                    _=&mut signal=>break false,
+                    reply=tokio::time::timeout(Duration::from_secs(100),Box::pin(session.request(r,client.as_ref())))=>match reply {
+                        Ok(result)=>result,Err(_)=>Err(anyhow::anyhow!("Operation timed out. Verify delivery before retrying")),
+                    },
                 },
                 Err(_) => Err(anyhow::anyhow!("Invalid request fields")),
             };
@@ -520,7 +688,13 @@ pub async fn run(
         drop(client);
         if let Some(handle) = handle {
             let release = handle.client().store_release();
-            handle.shutdown().await.into_result()?;
+            let report = handle.shutdown().await;
+            // An unlink can stop the SDK's automatic reconnect loop before we
+            // ask it to shut down. Its completed run is still a valid outcome.
+            ensure!(
+                report.shutdown.is_clean() && matches!(report.run, BotRunOutcome::Completed(_)),
+                "Account shutdown was incomplete"
+            );
             if reconnect {
                 tokio::time::timeout(Duration::from_secs(12), release.wait())
                     .await
@@ -530,6 +704,9 @@ pub async fn run(
         if !reconnect {
             return Ok(());
         }
+        generation = generation
+            .checked_add(1)
+            .context("Connection generation exhausted")?;
     }
 }
 
@@ -563,7 +740,7 @@ mod tests {
         let app = Session {
             dir: PathBuf::new(),
             db: Store::memory()?,
-            status: Mutex::new(Value::Null),
+            status: Mutex::new(json!({"state":"online","me":ME,"generation":1})),
             emit: Arc::new(move |v| sink.lock().unwrap().push(v)),
         };
         app.publish(fixture("a", 12, "New"), true)?;
@@ -636,7 +813,7 @@ mod tests {
         let app = Session {
             dir: PathBuf::new(),
             db: Store::memory()?,
-            status: Mutex::new(Value::Null),
+            status: Mutex::new(json!({"state":"online","me":ME,"generation":1})),
             emit: Arc::new(move |v| sink.lock().unwrap().push(v)),
         };
         let row = fixture("target", 100, "original text");
@@ -688,6 +865,146 @@ mod tests {
         let (reply, wire) = app.db.get(GROUP, "reply")?;
         assert!(reply.quote.is_empty());
         assert!(wire.context_info().unwrap().quoted_message.is_unset());
+        Ok(())
+    }
+
+    #[test]
+    fn unlink_waits_for_operator_and_preserves_profile_identity() -> Result<()> {
+        let store = Store::memory()?;
+        store.bind(ME)?;
+        assert_eq!(store.device_file(false)?.as_deref(), Some("device.sqlite3"));
+        assert_eq!(store.device_file(true)?.as_deref(), Some("device.sqlite3"));
+        store.unlinked()?;
+        assert!(store.device_file(false)?.is_none());
+        assert!(store.device_file(false)?.is_none());
+        assert_eq!(
+            store.device_file(true)?.as_deref(),
+            Some("device-1.sqlite3")
+        );
+        assert_eq!(
+            store.device_file(false)?.as_deref(),
+            Some("device-1.sqlite3")
+        );
+        assert!(store.bind(FRIEND).is_err());
+        store.bind(ME)?;
+        store.unlinked()?;
+        assert_eq!(
+            store.device_file(true)?.as_deref(),
+            Some("device-2.sqlite3")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stale_requests_and_non_online_messages_are_rejected() -> Result<()> {
+        let request = Request {
+            expected_me: Some(ME.into()),
+            generation: Some(9),
+            ..Default::default()
+        };
+        let state = json!({"me":ME,"generation":9,"state":"online"});
+        request.check_identity(&state, ME)?;
+        assert!(request.check_identity(&state, FRIEND).is_err());
+        assert!(
+            request
+                .check_identity(&json!({"me":ME,"generation":10,"state":"online"}), ME)
+                .is_err()
+        );
+        assert!(
+            request
+                .check_identity(
+                    &json!({"me":FRIEND,"generation":9,"state":"online"}),
+                    FRIEND
+                )
+                .is_err()
+        );
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let app = Session {
+            dir: PathBuf::new(),
+            db: Store::memory()?,
+            status: Mutex::new(state),
+            emit: Arc::new(move |e| sink.lock().unwrap().push(e)),
+        };
+        let item = fixture("a", 5, "hello").0;
+        app.emit_message(&item)?;
+        app.begin("connecting", 10);
+        app.emit_message(&item)?;
+        app.begin("logged_out", 10);
+        app.emit_message(&item)?;
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0]["me"], ME);
+        assert_eq!(events[0]["generation"], 9);
+        assert_eq!(events[2]["me"], "");
+        Ok(())
+    }
+
+    #[test]
+    fn expired_qr_is_cleared_once_and_lid_quotes_recognize_the_owner() -> Result<()> {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let app = Session {
+            dir: PathBuf::new(),
+            db: Store::memory()?,
+            status: Mutex::new(json!({"state":"qr","qr":"example","expires_at":25})),
+            emit: Arc::new(move |e| sink.lock().unwrap().push(e)),
+        };
+        app.expire_qr(24);
+        assert!(events.lock().unwrap().is_empty());
+        app.expire_qr(25);
+        app.expire_qr(26);
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["state"], "error");
+        assert_eq!(events[0]["qr"], "");
+        let mut ctx = wa::ContextInfo::default();
+        ctx.stanza_id = Some("parent".into());
+        ctx.participant = Some(ME.into());
+        let body = wa::Message::text_with_context("reply", ctx);
+        let m = fixture("answer", 12, "reply").0;
+        assert!(
+            parse(m.clone(), &body, &["123@s.whatsapp.net".into(), ME.into()])
+                .unwrap()
+                .0
+                .reply_to_me
+        );
+        assert!(!parse(m, &body, &[FRIEND.into()]).unwrap().0.reply_to_me);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn limited_chat_lookup_preserves_order_and_legacy_unbounded_queries() -> Result<()> {
+        let app = Session {
+            dir: PathBuf::new(),
+            db: Store::memory()?,
+            status: Mutex::new(json!({"state":"offline"})),
+            emit: Arc::new(|_| {}),
+        };
+        let mut rows = Vec::new();
+        for i in 1..=101 {
+            let mut row = fixture("id", i, "text");
+            row.0.chat = format!("{i}@g.us");
+            rows.push(row);
+        }
+        app.db.insert(&rows, "", false)?;
+        for (limit, len) in [(None, 101), (Some(0), 0), (Some(3), 3), (Some(150), 100)] {
+            let result = app
+                .request(
+                    Request {
+                        op: "chats".into(),
+                        limit,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await?;
+            let chats = result["chats"].as_array().unwrap();
+            assert_eq!(chats.len(), len);
+            if len > 0 {
+                assert_eq!(chats[0]["chat"], "101@g.us");
+            }
+        }
         Ok(())
     }
 

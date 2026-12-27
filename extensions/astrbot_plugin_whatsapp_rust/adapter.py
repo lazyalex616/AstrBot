@@ -39,9 +39,12 @@ class WhatsAppEvent(AstrMessageEvent):
     def __init__(self, obj, adapter):
         super().__init__(obj.message_str, obj, adapter.meta(), obj.session_id)
         self.platform = adapter
+        self.generation = adapter.generation
 
     async def send(self, message: MessageChain):
-        await self.platform.deliver(self.message_obj.raw_message["chat"], message)
+        await self.platform.deliver(
+            self.message_obj.raw_message["chat"], message, self.generation
+        )
         await super().send(message)
 
 
@@ -62,6 +65,7 @@ class WhatsAppAdapter(Platform):
             / hashlib.sha256(config["id"].encode()).hexdigest()[:32]
         )
         self.connection = {"state": "connecting"}
+        self.generation = 0
         self.pending = {}
         self.process = None
         self.inboxes = {}
@@ -71,6 +75,7 @@ class WhatsAppAdapter(Platform):
         self.seen = OrderedDict()
         self.stopping = False
         self.write_lock = asyncio.Lock()
+        self.reconnect_lock = asyncio.Lock()
 
     def meta(self):
         return PlatformMetadata(
@@ -82,8 +87,14 @@ class WhatsAppAdapter(Platform):
 
     def pairing_state(self):
         """Render the latest ephemeral QR for authenticated owner views."""
-        info = self.connection.copy()
+        info = {
+            k: self.connection[k]
+            for k in ("state", "qr", "expires_at")
+            if self.connection.get(k)
+        }
         if info.get("qr"):
+            if info.get("expires_at", 0) <= time.time():
+                return {"state": "error", "reason": "expired"}
             buffer = io.BytesIO()
             qrcode.make(info["qr"]).save(buffer, format="PNG")
             info["qr"] = (
@@ -91,16 +102,46 @@ class WhatsAppAdapter(Platform):
             )
         return info
 
+    def _set_connection(self, row):
+        if self.connection.get("state") == "online" and (
+            row.get("state") != "online"
+            or row.get("me") != self.connection.get("me")
+            or row.get("generation") != self.connection.get("generation")
+        ):
+            self.generation += 1
+        self.connection = {
+            k: row[k]
+            for k in ("state", "me", "lid", "generation")
+            if row.get(k) is not None
+        }
+        if row.get("state") == "qr":
+            self.connection.update(
+                qr=row.get("qr", ""), expires_at=row.get("expires_at", 0)
+            )
+
+    def _check_generation(self, generation):
+        if self.connection.get("state") != "online" or generation != self.generation:
+            raise ConnectionError("WhatsApp session changed. Message was not replayed.")
+
     async def request(self, op, **fields):
         """Submit once. A lost response never authorizes a second send."""
         proc = self.process
         if not proc or proc.returncode is not None or not proc.stdin:
             raise ConnectionError("WhatsApp client is offline")
+        generation = self.generation
+        bound = op in {"send", "download", "reaction", "read"}
+        if bound and "generation" in self.connection:
+            fields.update(
+                expected_me=self.connection.get("me"),
+                generation=self.connection["generation"],
+            )
         uid = uuid.uuid4().hex
         future = asyncio.get_running_loop().create_future()
         self.pending[uid] = future
         try:
             async with self.write_lock:
+                if bound:
+                    self._check_generation(generation)
                 proc.stdin.write(
                     (json.dumps({"op": op, "id": uid, **fields}) + "\n").encode()
                 )
@@ -109,8 +150,20 @@ class WhatsAppAdapter(Platform):
         finally:
             self.pending.pop(uid, None)
 
-    async def deliver(self, chat, chain):
+    async def reconnect(self):
+        """Restart transport only on an explicit request for an inactive session."""
+        async with self.reconnect_lock:
+            if self.pairing_state()["state"] not in {"error", "offline", "logged_out"}:
+                return
+            previous = self.connection
+            await self.request("reconnect")
+            if self.connection is previous:
+                self._set_connection({"state": "connecting"})
+
+    async def deliver(self, chat, chain, generation=None):
         """Send text and attachments in order with an optional native quotation."""
+        generation = self.generation if generation is None else generation
+        self._check_generation(generation)
         reply = next((str(p.id) for p in chain.chain if isinstance(p, Reply)), None)
         parts = []
         text = ""
@@ -160,6 +213,7 @@ class WhatsAppAdapter(Platform):
         if not parts:
             raise ValueError("Nothing to send")
         for part in parts:
+            self._check_generation(generation)
             if not part["mentions"]:
                 part.pop("mentions")
             if reply:
@@ -175,11 +229,18 @@ class WhatsAppAdapter(Platform):
 
     async def incoming(self, m):
         """Project live Rust events onto AstrBot's native message chain."""
+        generation = self.generation
+        if self.connection.get("state") != "online":
+            return
         if m.get("from_me") or m.get("historical") or m.get("is_history"):
             return
         chat = m.get("chat")
         key = m.get("message_id")
         me = self.connection.get("me")
+        if m.get("me", me) != me or m.get("generation") != self.connection.get(
+            "generation"
+        ):
+            return
         if not (chat and key and me) or chat.endswith(("@newsletter", "@broadcast")):
             return
         identity = (me, chat, key, m.get("kind") in {"revoke", "recalled"})
@@ -198,10 +259,15 @@ class WhatsAppAdapter(Platform):
         obj.message_str = m.get("text") or ""
         obj.message = []
         if m.get("reply_to"):
+            author = m.get("reply_sender") or ""
+            if m.get("reply_to_me") or (
+                author and author == self.connection.get("lid")
+            ):
+                author = me
             obj.message.append(
                 Reply(
                     id=m["reply_to"],
-                    sender_id=m.get("reply_sender") or "",
+                    sender_id=author,
                     message_str=m.get("quote")
                     or m.get("reply_text")
                     or m.get("quoted_text")
@@ -209,7 +275,9 @@ class WhatsAppAdapter(Platform):
                 )
             )
         mentions = list(m.get("mentions") or [])
-        if m.get("mentioned_me") and me not in mentions:
+        if (
+            m.get("mentioned_me") or self.connection.get("lid") in mentions
+        ) and me not in mentions:
             mentions.append(me)
         obj.message.extend(At(qq=i) for i in mentions)
         if obj.message_str:
@@ -238,6 +306,8 @@ class WhatsAppAdapter(Platform):
                 obj.message.append(Plain(f"[{kind} unavailable]"))
         if not obj.message and kind not in {"revoke", "recalled"}:
             return
+        if generation != self.generation:
+            return
         event = WhatsAppEvent(obj, self)
         if self.config.get("astrweave_managed"):
             event.set_extra("astrweave_managed", True)
@@ -255,16 +325,16 @@ class WhatsAppAdapter(Platform):
     def enqueue(self, row):
         """Keep chat order without blocking text in other chats behind media."""
         chat = row.get("chat")
-        if not chat:
+        if not chat or self.connection.get("state") != "online":
             return
         if self.waiting >= 512:
             logger.error("WhatsApp event queue full. Review client history.")
             return
         self.waiting += 1
         if chat in self.inboxes:
-            self.inboxes[chat].append(row)
+            self.inboxes[chat].append((self.generation, row))
             return
-        self.inboxes[chat] = deque([row])
+        self.inboxes[chat] = deque([(self.generation, row)])
         task = asyncio.create_task(self.consume(chat))
         self.workers.add(task)
         task.add_done_callback(self.workers.discard)
@@ -274,7 +344,9 @@ class WhatsAppAdapter(Platform):
         try:
             while items:
                 try:
-                    await self.incoming(items[0])
+                    generation, row = items[0]
+                    if generation == self.generation:
+                        await self.incoming(row)
                 except Exception as exc:
                     logger.warning(
                         "WhatsApp event unavailable (%s)", type(exc).__name__
@@ -313,26 +385,28 @@ class WhatsAppAdapter(Platform):
                 "SSL_CERT_DIR",
             }
         }
-        proc = await asyncio.create_subprocess_exec(
-            binary,
-            "--headless",
-            "--data-dir",
-            str(self.directory),
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-            limit=4 * 1024 * 1024,
-            env=env,
-        )
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                binary,
+                "--headless",
+                "--data-dir",
+                str(self.directory),
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                limit=4 * 1024 * 1024,
+                env=env,
+            )
+        except OSError:
+            self._set_connection({"state": "error"})
+            raise
         self.process = proc
         self.stopping = False
         try:
             async for line in proc.stdout:
                 row = json.loads(line)
                 if row.get("event") == "status":
-                    self.connection = {
-                        k: row[k] for k in ("state", "me", "qr") if row.get(k)
-                    }
+                    self._set_connection(row)
                 elif row.get("event") == "message":
                     # Never block the pipe reader behind a download's own response.
                     self.enqueue(row)
@@ -353,18 +427,25 @@ class WhatsAppAdapter(Platform):
 
     async def terminate(self):
         self.stopping = True
-        self.connection = {"state": "offline"}
+        self._set_connection({"state": "offline"})
         for f in list(self.pending.values()):
             if not f.done():
                 f.set_exception(ConnectionError("WhatsApp client stopped"))
         proc, self.process = self.process, None
         if proc and proc.returncode is None:
-            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
-                proc.stdin.write(b'{"id":"shutdown","op":"stop"}\n')
-                await proc.stdin.drain()
-                proc.stdin.close()
+            if os.name == "posix":
+                # Rust handles SIGTERM even during an in-flight media request.
+                with contextlib.suppress(ProcessLookupError):
+                    proc.terminate()
+            else:
+                with contextlib.suppress(
+                    BrokenPipeError, ConnectionResetError, TimeoutError
+                ):
+                    proc.stdin.write(b'{"id":"shutdown","op":"stop"}\n')
+                    await asyncio.wait_for(proc.stdin.drain(), timeout=2)
+                    proc.stdin.close()
             try:
-                await asyncio.wait_for(proc.wait(), timeout=6)
+                await asyncio.wait_for(proc.wait(), timeout=18)
             except TimeoutError:
                 with contextlib.suppress(ProcessLookupError):
                     proc.kill()
