@@ -88,6 +88,10 @@ pub fn parse(mut m: Message, wire: &wa::Message, own: &[String]) -> Option<(Mess
             .any(|jid| own.contains(&jid.to_non_ad_string()));
         m.reply_to = c.stanza_id.clone().unwrap_or_default();
         m.reply_sender = c.participant.clone().unwrap_or_default();
+        m.reply_to_me = !m.reply_to.is_empty()
+            && m.reply_sender
+                .parse::<Jid>()
+                .is_ok_and(|j| own.contains(&j.to_non_ad_string()));
         if let Some(quoted) = c.quoted_message.as_option().filter(|q| !q.is_view_once()) {
             m.quote = quoted
                 .text_content()
