@@ -1,0 +1,12 @@
+{
+  "metadata": {
+    "display_name": "AstrWeave Assistant",
+    "desc": "Configure conversation rules, personas, models, skills and memory."
+  },
+  "views": {
+    "assistant": {
+      "title": "AstrWeave Assistant",
+      "description": "Configure conversation rules, personas, models, skills and memory."
+    }
+  }
+}

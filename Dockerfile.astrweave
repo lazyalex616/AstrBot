@@ -1,0 +1,39 @@
+# syntax=docker/dockerfile:1
+# Build from the public source tree. No running instance or account is required.
+FROM rust:1-bookworm AS wa
+WORKDIR /wa
+COPY clients/whatsapp/ ./
+RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/wa/target \
+    cargo build -j 6 --locked --no-default-features --release && cp target/release/astrweave-whatsapp /usr/local/bin/
+
+FROM soulter/astrbot:v4.30.5@sha256:488156b7ed38f1af053598fe20fa42f3a02861db5ad5f3c2745b56403f13e6a6 AS upstream
+WORKDIR /packages
+RUN git clone --depth 1 --branch v0.4.30 https://github.com/neozhu/astrbot-plugin-wechat-native.git native && \
+    test "$(git -C native rev-parse HEAD)" = cfa9c03ee73059ae18ae7e74e6ab3f6b5ac8d795 && \
+    git clone --depth 1 --branch v0.16.0 https://github.com/sl251/astrbot_plugin_antigravity_acp.git agy && \
+    test "$(git -C agy rev-parse HEAD)" = 88abf660c1e1546a02f910f7155f22bf44871efb && \
+    rm -rf native/.git agy/.git
+RUN curl -fsSL --retry 3 https://github.com/thisnick/agent-wechat/releases/download/v4.16.0/wx-v4.16.0-linux-x64-gnu -o wx && \
+    echo '6a9cb2eda2155e2c1939988e7864cfe6589a4e2272320349dda9f854b01a65e0  wx'|sha256sum -c && chmod 755 wx
+RUN curl -fsSL --retry 3 https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.4-4620199824064512/linux-x64/cli_linux_x64.tar.gz -o agy.tar.gz && \
+    echo 'ec5844c3130cd78b9ccdb10ec9bf6f6ec960933b4cc3efe7c23c6a80b4635591d2a4b3cc9d8e25c5afe0b60adddca3452cbea67112bade42f09240ad5e1d3272  agy.tar.gz'|sha512sum -c && tar xzf agy.tar.gz antigravity
+
+FROM soulter/astrbot:v4.30.5@sha256:488156b7ed38f1af053598fe20fa42f3a02861db5ad5f3c2745b56403f13e6a6
+LABEL org.opencontainers.image.source="https://github.com/lazyalex616/AstrBot" org.opencontainers.image.licenses="AGPL-3.0-or-later"
+WORKDIR /AstrBot
+ENV HOME=/AstrBot/data/astrweave/home PYTHONUNBUFFERED=1
+COPY --from=upstream /packages/wx /usr/local/bin/wx
+COPY --from=upstream /packages/antigravity /usr/local/bin/agy
+COPY --from=upstream /packages/native /opt/astrweave/plugins/astrbot_plugin_wechat_native
+COPY --from=upstream /packages/agy /opt/astrweave/plugins/astrbot_plugin_antigravity_acp
+COPY --from=wa /usr/local/bin/astrweave-whatsapp /usr/local/bin/
+COPY extensions/ /opt/astrweave/plugins/
+COPY deploy/astrweave/entry.py /opt/astrweave/entry.py
+COPY deploy/astrweave/verify.py /opt/astrweave/verify.py
+COPY deploy/astrweave/skills/ /opt/astrweave/skills/
+COPY deploy/astrweave/aw.py /usr/local/bin/aw
+COPY LICENSE /opt/astrweave/
+RUN sed -i 's/\r$//' /usr/local/bin/aw && chmod 755 /usr/local/bin/aw /usr/local/bin/agy && python -c 'import jwt,cryptography,qrcode,pypdf'
+EXPOSE 6185
+HEALTHCHECK --interval=30s --start-period=90s --timeout=5s CMD curl -fsS http://127.0.0.1:6185/ >/dev/null || exit 1
+ENTRYPOINT ["/usr/bin/tini","-g","--","python","/opt/astrweave/entry.py"]

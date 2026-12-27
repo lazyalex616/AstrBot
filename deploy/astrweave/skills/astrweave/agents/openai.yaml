@@ -1,0 +1,4 @@
+interface:
+  display_name: "AstrWeave Assistant"
+  short_description: "Configure and tune per-chat AstrBot assistant rules"
+  default_prompt: "Use $astrweave to diagnose why a conversation is silent and preview a fix."

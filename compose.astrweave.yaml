@@ -1,0 +1,19 @@
+name: astrbot-astrweave
+services:
+  astrbot:
+    image: astrbot-astrweave:local
+    build:
+      context: .
+      dockerfile: Dockerfile.astrweave
+    platform: linux/amd64
+    restart: unless-stopped
+    stop_grace_period: 45s
+    ports:
+      - "${ASTRWEAVE_BIND:-127.0.0.1}:${ASTRWEAVE_PORT:-6185}:6185"
+    environment:
+      ASTRWEAVE_WECHAT: "${ASTRWEAVE_WECHAT:-1}"
+      TZ: "${TZ:-Etc/UTC}"
+    volumes:
+      - astrweave-data:/AstrBot/data
+volumes:
+  astrweave-data:

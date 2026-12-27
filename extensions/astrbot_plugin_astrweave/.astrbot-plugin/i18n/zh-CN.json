@@ -1,0 +1,12 @@
+{
+  "metadata": {
+    "display_name": "星织助手",
+    "desc": "按会话配置自动回复、人格、模型、技能和记忆。"
+  },
+  "views": {
+    "assistant": {
+      "title": "星织助手",
+      "description": "按会话配置自动回复、人格、模型、技能和记忆。"
+    }
+  }
+}

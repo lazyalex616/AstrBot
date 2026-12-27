@@ -1,0 +1,10 @@
+name: astrbot_plugin_astrweave
+display_name: 星织助手 (AstrWeave Assistant)
+desc: Per-conversation assistant with native providers, configurable instructions, skills and bounded memory.
+author: AstrWeave contributors
+version: 1.0.0
+views:
+  - name: assistant
+    target: plugin_page
+    title: AstrWeave Assistant
+    icon: views/assistant/icon.svg
