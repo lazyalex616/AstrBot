@@ -102,7 +102,10 @@ fn main() -> Result<()> {
                 }
                 if n >= 1024 * 1024 && buf.last() != Some(&b'\n') {
                     errors(json!({"id":null,"ok":false,"error":"Exceeded request size limit"}));
-                    break;
+                    if input.skip_until(b'\n').is_err() {
+                        break;
+                    }
+                    continue;
                 }
                 match serde_json::from_slice::<Value>(&buf) {
                     Ok(value) => {
@@ -114,8 +117,13 @@ fn main() -> Result<()> {
                 }
             }
         });
-        if let Err(e) = runtime()?.block_on(Box::pin(engine::run(dir, rx, output.clone(), offline)))
-        {
+        if let Err(e) = runtime()?.block_on(Box::pin(engine::run(
+            dir,
+            rx,
+            output.clone(),
+            offline,
+            std::future::pending(),
+        ))) {
             output(json!({"event":"status","state":"error","error":e.to_string()}));
             return Err(e);
         }

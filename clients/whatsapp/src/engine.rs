@@ -24,7 +24,9 @@ struct Request {
     chat: String,
     message_id: String,
     reply_to: String,
+    origins: Vec<String>,
     path: String,
+    filename: String,
     kind: String,
     text: String,
     mentions: Vec<String>,
@@ -34,9 +36,48 @@ struct Request {
     starred: bool,
     expected_me: Option<String>,
     generation: Option<u64>,
+    epoch: Option<u64>,
+    deadline_ms: Option<u64>,
 }
 
 impl Request {
+    fn check_origins(&self, db: &Store) -> Result<()> {
+        for id in self.origins.iter().chain(std::iter::once(&self.reply_to)) {
+            if !id.is_empty() {
+                db.get(&self.chat, id)
+                    .context("Quoted message is unavailable")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn decode(input: Value) -> Result<Self> {
+        match input["op"].as_str() {
+            Some("pin" | "archive" | "star" | "typing") => {
+                ensure!(input["enabled"].is_boolean(), "Missing enabled flag")
+            }
+            Some("reaction") => ensure!(
+                input["text"].is_string(),
+                "Specify a reaction or an empty string to remove it"
+            ),
+            _ => {}
+        }
+        let req: Self = serde_json::from_value(input).context("Invalid request fields")?;
+        req.duration()?;
+        Ok(req)
+    }
+
+    fn duration(&self) -> Result<Duration> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis() as u64;
+        let remaining = self
+            .deadline_ms
+            .map_or(100_000, |end| end.saturating_sub(now));
+        ensure!(remaining > 0, "Request expired before execution");
+        Ok(Duration::from_millis(remaining.min(100_000)))
+    }
+
     fn check_identity(&self, status: &Value, actual: &str) -> Result<()> {
         ensure!(
             status["state"] == "online" && !actual.is_empty() && status["me"] == actual,
@@ -44,7 +85,8 @@ impl Request {
         );
         ensure!(
             self.expected_me.as_deref().is_none_or(|me| me == actual)
-                && self.generation.is_none_or(|n| status["generation"] == n),
+                && self.generation.is_none_or(|n| status["generation"] == n)
+                && self.epoch.is_none_or(|n| status["epoch"] == n),
             "Account or connection changed. Review the destination before retrying"
         );
         Ok(())
@@ -84,7 +126,9 @@ impl Session {
                 .map(|j| j.to_non_ad_string())
                 .unwrap_or_default()
         };
-        let event = json!({"event":"status","state":state,"me":address(client.pn()),"lid":address(client.lid()),"qr":qr,
+        let epoch = current["epoch"].as_u64().unwrap_or_default()
+            + u64::from(state == "online" && current["state"] != "online");
+        let event = json!({"event":"status","state":state,"epoch":epoch,"me":address(client.pn()),"lid":address(client.lid()),"qr":qr,
             "generation":current["generation"],"expires_at":if ttl>0 { time::now_secs_u64()+ttl } else { 0 },"error":error});
         *current = event.clone();
         (self.emit)(event);
@@ -111,6 +155,7 @@ impl Session {
             event["event"] = "message".into();
             event["me"] = status["me"].clone();
             event["generation"] = status["generation"].clone();
+            event["epoch"] = status["epoch"].clone();
             (self.emit)(event);
         }
         Ok(())
@@ -118,7 +163,10 @@ impl Session {
 
     fn publish(&self, row: (Message, Vec<u8>), live: bool) -> Result<()> {
         let m = &row.0;
-        let inserted = self.db.insert(std::slice::from_ref(&row), "", true)?;
+        let (inserted, recalls) = self.db.insert(std::slice::from_ref(&row), "", true)?;
+        for event in recalls {
+            self.notify_recall(&event)?;
+        }
         if inserted == 0 {
             return Ok(());
         }
@@ -129,7 +177,11 @@ impl Session {
                 json!({"event":"reaction","chat":m.chat,"sender":m.sender,"message_id":m.reply_to,"text":m.text}),
             );
         } else if live {
-            self.emit_message(m)?;
+            if m.reply_to.is_empty() {
+                self.emit_message(m)?;
+            } else {
+                self.emit_message(&self.db.get(&m.chat, &m.message_id)?.0)?;
+            }
         } else {
             (self.emit)(json!({"event":"changed","chat":m.chat}));
         }
@@ -156,6 +208,27 @@ impl Session {
         let Some(path) = self.db.revoke(&message, alternate)? else {
             return Ok(());
         };
+        self.remove_media(&path);
+        if live {
+            self.emit_message(&message)?;
+        } else {
+            self.notify_recall(&message)?;
+        }
+        Ok(())
+    }
+
+    fn notify_recall(&self, message: &Message) -> Result<()> {
+        let me = self.db.owner()?;
+        let state = self.status.lock().unwrap();
+        (self.emit)(
+            json!({"event":"recall","kind":"revoke","me":me,"generation":state["generation"],
+            "epoch":state["epoch"],"chat":message.chat,"sender":message.sender,"from_me":message.from_me,
+            "message_id":message.message_id,"reply_to":message.reply_to,"timestamp":message.timestamp}),
+        );
+        Ok(())
+    }
+
+    fn remove_media(&self, path: &str) {
         if !path.is_empty()
             && let Ok(root) = self.dir.canonicalize()
         {
@@ -172,12 +245,6 @@ impl Session {
                 let _ = std::fs::remove_file(file);
             }
         }
-        if live {
-            self.emit_message(&message)?;
-        } else {
-            (self.emit)(json!({"event":"changed","chat":message.chat}));
-        }
-        Ok(())
     }
 
     fn event(&self, generation: u64, event: &Event, client: &Client) -> Result<()> {
@@ -316,46 +383,52 @@ impl Session {
                         continue;
                     }
                     for chunk in conversation.messages.chunks(128) {
-                        let rows = chunk
-                            .iter()
-                            .filter_map(|item| {
-                                let web = item.message.as_option()?;
-                                if web.ephemeral_duration.unwrap_or(0) > 0
-                                    || web.ignore.unwrap_or(false)
-                                {
-                                    return None;
-                                }
-                                let key = &web.key;
-                                let from_me = key.from_me.unwrap_or(false);
-                                let sender = if from_me {
-                                    me.clone()
-                                } else {
-                                    key.participant
-                                        .clone()
-                                        .or_else(|| web.participant.clone())
-                                        .unwrap_or_else(|| chat.clone())
-                                };
-                                parse(
-                                    Message {
-                                        chat: chat.clone(),
-                                        sender,
-                                        from_me,
-                                        message_id: key.id.clone()?,
-                                        name: web.push_name.clone().unwrap_or_default(),
-                                        timestamp: web.message_timestamp?.try_into().ok()?,
-                                        starred: web.starred.unwrap_or(false),
-                                        ..Default::default()
-                                    },
-                                    web.message.as_option()?,
-                                    &own,
-                                )
-                            })
-                            .collect::<Vec<_>>();
-                        self.db.insert(
+                        let mut rows = Vec::with_capacity(chunk.len());
+                        for (message, body) in chunk.iter().filter_map(|item| {
+                            let web = item.message.as_option()?;
+                            if web.ephemeral_duration.unwrap_or(0) > 0
+                                || web.ignore.unwrap_or(false)
+                            {
+                                return None;
+                            }
+                            let key = &web.key;
+                            let from_me = key.from_me.unwrap_or(false);
+                            let sender = if from_me {
+                                me.clone()
+                            } else {
+                                key.participant
+                                    .clone()
+                                    .or_else(|| web.participant.clone())
+                                    .unwrap_or_else(|| chat.clone())
+                            };
+                            Some((
+                                Message {
+                                    chat: chat.clone(),
+                                    sender,
+                                    from_me,
+                                    message_id: key.id.clone()?,
+                                    name: web.push_name.clone().unwrap_or_default(),
+                                    timestamp: web.message_timestamp?.try_into().ok()?,
+                                    starred: web.starred.unwrap_or(false),
+                                    ..Default::default()
+                                },
+                                web.message.as_option()?,
+                            ))
+                        }) {
+                            if body.protocol_message.is_set() {
+                                self.revoke(message, body, None, false)?;
+                            } else if let Some(row) = parse(message, body, &own) {
+                                rows.push(row);
+                            }
+                        }
+                        let (_, recalls) = self.db.insert(
                             &rows,
                             conversation.name.as_deref().unwrap_or_default(),
                             false,
                         )?;
+                        for event in recalls {
+                            self.notify_recall(&event)?;
+                        }
                     }
                 }
                 (self.emit)(json!({"event":"history","progress":sync.progress()}));
@@ -371,11 +444,14 @@ impl Session {
                 };
                 let chat = r.source.chat.to_non_ad_string();
                 for id in &r.message_ids {
-                    if self.db.update(&chat, id.as_str(), |m| {
-                        if m.from_me && m.receipt != "read" {
+                    let mut changed = false;
+                    self.db.update(&chat, id.as_str(), |m| {
+                        if m.from_me && m.receipt != "read" && m.receipt != state {
                             m.receipt = state.into();
+                            changed = true;
                         }
-                    })? {
+                    })?;
+                    if changed {
                         (self.emit)(
                             json!({"event":"receipt","chat":chat,"message_id":id.as_str(),"state":state}),
                         );
@@ -410,7 +486,8 @@ impl Session {
             "messages" => {
                 address(chat)?;
                 return Ok(
-                    json!({"messages":self.db.messages(chat,&req.query,req.limit.unwrap_or(100),req.starred)?}),
+                    json!({"messages":self.db.messages(chat,&req.query,req.limit.unwrap_or(100),req.starred)?,
+                        "query":req.query,"starred":req.starred,"limit":req.limit.unwrap_or(100)}),
                 );
             }
             "pin" | "archive" => {
@@ -458,10 +535,13 @@ impl Session {
         match op {
             "send" => {
                 let ctx = quote(&self.db, &jid, &req.reply_to, &req.mentions)?;
-                let msg = prepare(client, &req.text, &req.path, &req.kind, ctx).await?;
+                let msg =
+                    prepare(client, &req.text, &req.path, &req.kind, &req.filename, ctx).await?;
                 // A media upload can outlive a network transition.
                 let current = client.pn().context("Missing identity")?.to_non_ad_string();
                 req.check_identity(&self.status.lock().unwrap(), &current)?;
+                req.duration()?;
+                req.check_origins(&self.db)?;
                 ensure!(
                     client.is_logged_in() && current == me,
                     "Account is not connected"
@@ -502,10 +582,21 @@ impl Session {
             }
             "download" => {
                 let (m, wire) = self.db.get(chat, id)?;
-                let path = download(client, &self.dir, &m, &wire).await?;
-                self.db.update(chat, id, |msg| {
-                    msg.path = path.to_string_lossy().into_owned()
-                })?;
+                if !m.path.is_empty()
+                    && let Ok(path) = PathBuf::from(&m.path).canonicalize()
+                    && path.parent() == Some(self.dir.canonicalize()?.join("media").as_path())
+                    && path.is_file()
+                {
+                    return Ok(json!({"path":path}));
+                }
+                let mut pending = download(client, &self.dir, &m, &wire).await?;
+                ensure!(
+                    self.db.update(chat, id, |msg| {
+                        msg.path = pending.0.to_string_lossy().into_owned()
+                    })?,
+                    "Message was revoked during download"
+                );
+                let path = std::mem::take(&mut pending.0);
                 Ok(json!({"path":path}))
             }
             "members" => {
@@ -525,12 +616,12 @@ impl Session {
             "read" => {
                 let mut senders = BTreeMap::<String, Vec<String>>::new();
                 let messages = if id.is_empty() {
-                    self.db.messages(chat, "", 100, false)?
+                    self.db.unread(chat)?
                 } else {
                     vec![self.db.get(chat, id)?.0]
                 };
                 for m in messages {
-                    if !m.from_me {
+                    if !m.from_me && m.kind != "revoke" {
                         senders.entry(m.sender).or_default().push(m.message_id);
                     }
                 }
@@ -547,8 +638,8 @@ impl Session {
                             &ids.iter().map(String::as_str).collect::<Vec<_>>(),
                         )
                         .await?;
+                    self.db.mark_read(chat, &ids)?;
                 }
-                self.db.update_chat(chat, |c| c.unread = 0)?;
                 Ok(json!({}))
             }
             _ => unreachable!(),
@@ -561,6 +652,7 @@ pub async fn run(
     mut rx: mpsc::Receiver<Value>,
     emit: Output,
     offline: bool,
+    closed: impl std::future::Future<Output = ()>,
 ) -> Result<()> {
     std::fs::create_dir_all(&dir)?;
     #[cfg(unix)]
@@ -574,7 +666,9 @@ pub async fn run(
     }
     // Arm both SIGINT and SIGTERM before announcing readiness, and keep the
     // same listener alive while uploads, downloads and reconnects are pending.
-    let signal = shutdown_signal();
+    let signal = async {
+        tokio::select! { _ = shutdown_signal() => (), _ = closed => () }
+    };
     tokio::pin!(signal);
     tokio::select! {
         biased;
@@ -627,7 +721,11 @@ pub async fn run(
                                 return;
                             }
                             if let Err(e) = app.event(generation, &event, &client) {
-                                app.set_state(generation, "error", &client, "", 0, &e.to_string());
+                                if matches!(&*event, Event::HistorySync(_) | Event::Receipt(_)) {
+                                    (app.emit)(json!({"event":"warning","error":"History or receipt update failed"}));
+                                } else {
+                                    app.set_state(generation, "error", &client, "", 0, &e.to_string());
+                                }
                             }
                         })
                         .await;
@@ -652,8 +750,17 @@ pub async fn run(
                 emit(json!({"id":null,"ok":false,"error":"Requests require a string id"}));
                 continue;
             }
-            let result = match serde_json::from_value::<Request>(command) {
+            let result = match Request::decode(command) {
                 Ok(r) if r.op == "stop" || r.op == "reconnect" => {
+                    if r.op == "reconnect" {
+                        let status = session.status.lock().unwrap();
+                        if status["state"] == "online"
+                            || r.generation.is_some_and(|g| status["generation"] != g)
+                        {
+                            emit(json!({"id":id,"ok":true,"data":{"skipped":true}}));
+                            continue;
+                        }
+                    }
                     if r.op == "reconnect" && offline {
                         emit(
                             json!({"id":id,"ok":false,"error":"Restart without --offline to connect"}),
@@ -671,14 +778,22 @@ pub async fn run(
                     emit(json!({"id":id,"ok":true,"data":{}}));
                     break r.op == "reconnect";
                 }
-                Ok(r) => tokio::select! {
+                Ok(r) => {
+                    let Ok(timeout) = r.duration() else {
+                        emit(
+                            json!({"id":id,"ok":false,"error":"Request expired before execution"}),
+                        );
+                        continue;
+                    };
+                    tokio::select! {
                     biased;
                     _=&mut signal=>break false,
-                    reply=tokio::time::timeout(Duration::from_secs(100),Box::pin(session.request(r,client.as_ref())))=>match reply {
+                    reply=tokio::time::timeout(timeout,Box::pin(session.request(r,client.as_ref())))=>match reply {
                         Ok(result)=>result,Err(_)=>Err(anyhow::anyhow!("Operation timed out. Verify delivery before retrying")),
                     },
-                },
-                Err(_) => Err(anyhow::anyhow!("Invalid request fields")),
+                    }
+                }
+                Err(e) => Err(e),
             };
             emit(match result {
                 Ok(data) => json!({"id":id,"ok":true,"data":data}),
@@ -855,7 +970,7 @@ mod tests {
         assert_eq!(events[0]["kind"], "revoke");
         assert_eq!(events[0]["message_id"], "withdraw");
         assert_eq!(events[0]["reply_to"], "target");
-        assert_eq!(app.db.insert(&[row], "Room", false)?, 0);
+        assert_eq!(app.db.insert(&[row], "Room", false)?.0, 0);
         assert!(app.db.get(GROUP, "target").is_err());
         assert!(
             app.db
@@ -1005,6 +1120,100 @@ mod tests {
                 assert_eq!(chats[0]["chat"], "101@g.us");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_mutations_and_expired_requests_are_rejected() {
+        for op in ["pin", "archive", "star", "typing", "reaction"] {
+            assert!(Request::decode(json!({"op":op})).is_err());
+        }
+        assert!(Request::decode(json!({"op":"reaction","text":""})).is_ok());
+        assert!(Request::decode(json!({"op":"send","deadline_ms":1})).is_err());
+        let req = Request {
+            epoch: Some(1),
+            ..Default::default()
+        };
+        assert!(
+            req.check_identity(&json!({"me":ME,"state":"online","epoch":2}), ME)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn out_of_order_recalls_and_late_quotes_stay_erased() -> Result<()> {
+        let db = Store::memory()?;
+        let original = fixture("orig", 100, "private body");
+        let mut ctx = wa::ContextInfo::default();
+        ctx.stanza_id = Some("orig".into());
+        *ctx.quoted_message.get_or_insert_default() = wa::Message::text("private body");
+        let reply = wa::Message::text_with_context("answer", ctx);
+        let mut revoke = fixture("withdraw", 105, "recall").0;
+        revoke.reply_to = "orig".into();
+        db.revoke(&revoke, None)?;
+        let (count, recalls) = db.insert(&[original], "", true)?;
+        assert_eq!(count, 0);
+        assert_eq!(recalls[0].reply_to, "orig");
+        let row = parse(fixture("reply", 110, "answer").0, &reply, &[]).unwrap();
+        db.insert(&[row], "", true)?;
+        assert!(db.get(GROUP, "orig").is_err());
+        let (m, body) = db.get(GROUP, "reply")?;
+        assert!(m.quote.is_empty());
+        assert!(body.context_info().unwrap().quoted_message.is_unset());
+        assert!(!db.update(GROUP, "orig", |m| m.path = "late".into())?);
+        Ok(())
+    }
+
+    #[test]
+    fn unread_batches_advance_and_revoked_batch_inputs_block_unquoted_sends() -> Result<()> {
+        let db = Store::memory()?;
+        let rows: Vec<_> = (1..=101)
+            .map(|i| fixture(&i.to_string(), i, "text"))
+            .collect();
+        db.insert(&rows, "", true)?;
+        let first: Vec<_> = db
+            .unread(GROUP)?
+            .into_iter()
+            .map(|m| m.message_id)
+            .collect();
+        assert_eq!(first.len(), 100);
+        db.mark_read(GROUP, &first)?;
+        assert_eq!(db.unread(GROUP)?[0].message_id, "1");
+        let req = Request {
+            chat: GROUP.into(),
+            origins: vec!["1".into(), "2".into()],
+            ..Default::default()
+        };
+        req.check_origins(&db)?;
+        let mut event = fixture("recall", 110, "recall").0;
+        event.reply_to = "2".into();
+        db.revoke(&event, None)?;
+        assert!(req.check_origins(&db).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn read_and_revoke_only_change_the_targeted_unread_counts() -> Result<()> {
+        let db = Store::memory()?;
+        db.insert(
+            &[
+                fixture("a", 10, "first"),
+                fixture("b", 10, "second"),
+                fixture("c", 10, "latest"),
+            ],
+            "",
+            true,
+        )?;
+        for _ in 0..2 {
+            db.mark_read(GROUP, &["b".into()])?;
+        }
+        assert_eq!(db.chats()?[0].unread, 2);
+        let mut recall = fixture("withdraw", 11, "recall").0;
+        recall.reply_to = "a".into();
+        db.revoke(&recall, None)?;
+        let chat = &db.chats()?[0];
+        assert_eq!(chat.unread, 1);
+        assert_eq!(chat.preview, "latest");
         Ok(())
     }
 

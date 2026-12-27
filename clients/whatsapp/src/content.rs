@@ -92,7 +92,10 @@ pub fn parse(mut m: Message, wire: &wa::Message, own: &[String]) -> Option<(Mess
             && m.reply_sender
                 .parse::<Jid>()
                 .is_ok_and(|j| own.contains(&j.to_non_ad_string()));
-        if let Some(quoted) = c.quoted_message.as_option().filter(|q| !q.is_view_once()) {
+        if let Some(quoted) = c.quoted_message.as_option() {
+            if quoted.is_view_once() || quoted.get_ephemeral_expiration().is_some() {
+                return Some((m, without_quote(body)));
+            }
             m.quote = quoted
                 .text_content()
                 .or_else(|| quoted.get_caption())
@@ -103,6 +106,15 @@ pub fn parse(mut m: Message, wire: &wa::Message, own: &[String]) -> Option<(Mess
         }
     }
     Some((m, wire.encode_to_vec()))
+}
+
+pub fn without_quote(body: &wa::Message) -> Vec<u8> {
+    let mut base = body.get_base_message().clone();
+    if let Some(mut ctx) = base.context_info().cloned() {
+        ctx.quoted_message = MessageField::none();
+        base.set_context_info(ctx);
+    }
+    base.encode_to_vec()
 }
 
 pub fn quote(
@@ -132,6 +144,7 @@ pub async fn prepare(
     text: &str,
     path: &str,
     kind: &str,
+    filename: &str,
     ctx: Option<wa::ContextInfo>,
 ) -> Result<wa::Message> {
     ensure!(text.len() <= 65536, "Message exceeds 64 KiB");
@@ -147,11 +160,15 @@ pub async fn prepare(
     let mime = mime_guess::from_path(&file)
         .first_or_octet_stream()
         .to_string();
-    let name = file
-        .file_name()
-        .context("Invalid filename")?
-        .to_string_lossy()
-        .into_owned();
+    let name = if filename.is_empty() {
+        &file
+    } else {
+        Path::new(filename)
+    }
+    .file_name()
+    .context("Invalid filename")?
+    .to_string_lossy()
+    .into_owned();
     let media_type = match kind {
         "image" => MediaType::Image,
         "video" => MediaType::Video,
@@ -213,12 +230,23 @@ pub async fn prepare(
     })
 }
 
+/// A cancelled blocking task drops its result even if the writer finished later.
+pub struct PendingMedia(pub PathBuf);
+
+impl Drop for PendingMedia {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+}
+
 pub async fn download(
     client: &Client,
     dir: &Path,
     m: &Message,
     wire: &wa::Message,
-) -> Result<PathBuf> {
+) -> Result<PendingMedia> {
     let body = wire.get_base_message();
     let file: &dyn Downloadable = match m.kind.as_str() {
         "image" => &*body.image_message,
@@ -250,11 +278,13 @@ pub async fn download(
         _ => "bin",
     };
     let path = dir.join(format!("attachment-{}.{ext}", time::now_millis()));
-    tokio::task::spawn_blocking(move || -> Result<PathBuf> {
-        let mut dest = std::fs::File::create_new(&path)?;
+    tokio::task::spawn_blocking(move || -> Result<PendingMedia> {
+        let file = std::fs::File::create_new(&path)?;
+        let pending = PendingMedia(path);
+        let mut dest = file;
         dest.write_all(&bytes)?;
         dest.flush()?;
-        Ok(path)
+        Ok(pending)
     })
     .await?
 }
