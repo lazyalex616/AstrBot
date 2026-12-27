@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>WhatsApp</title>
+  <style>
+    body { margin: 0; font: 16px/1.55 system-ui, sans-serif; color: var(--astrbot-color-text, #212529); background: var(--astrbot-color-background, #f8fafc) }
+    main { max-width: 760px; margin: auto; padding: clamp(12px, 3vw, 32px) }
+    header, section > div { display: flex; gap: 12px; align-items: center; justify-content: space-between }
+    h1 { margin: 0; font-size: 24px; font-weight: 600 }
+    p, span { color: var(--astrbot-color-text-secondary, #455869) }
+    section { margin-top: 18px; padding: 20px; border-radius: 18px; background: var(--astrbot-color-surface, white); border: 1px solid var(--astrbot-color-border, #dae2e9) }
+    b { overflow-wrap: anywhere }
+    span { flex-shrink: 0 }
+    button { font: inherit; font-weight: 500; border: 0; border-radius: 24px; background: var(--astrbot-color-primary, #216d98); color: var(--astrbot-color-on-primary, white); padding: 9px 20px; cursor: pointer }
+    img { display: block; margin: 12px auto 0; width: min(320px, 100%); image-rendering: pixelated }
+  </style>
+  <script type="module" src="./devices.js"></script>
+</head>
+<body><main>
+  <header><h1>WhatsApp</h1><button type="button" disabled>Refresh</button></header>
+  <p id="hint" role="status"></p>
+  <div id="devices"></div>
+</main></body>
+</html>

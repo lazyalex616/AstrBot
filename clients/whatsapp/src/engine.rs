@@ -1,0 +1,704 @@
+//! One actor owns the account. The desktop and stdio exchange identical requests
+//! and responses with this actor, including the same acknowledgements and errors.
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::mpsc;
+use whatsapp_rust::{prelude::*, time, wacore::types::presence::ReceiptType};
+
+use crate::{
+    content::{address, download, parse, prepare, quote},
+    store::{Message, Store},
+};
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Request {
+    op: String,
+    chat: String,
+    message_id: String,
+    reply_to: String,
+    path: String,
+    kind: String,
+    text: String,
+    mentions: Vec<String>,
+    query: String,
+    limit: Option<usize>,
+    enabled: bool,
+    starred: bool,
+}
+
+pub type Output = Arc<dyn Fn(Value) + Send + Sync>;
+struct Session {
+    db: Store,
+    dir: PathBuf,
+    status: Mutex<Value>,
+    emit: Output,
+}
+
+impl Session {
+    fn set_state(&self, state: &str, client: &Client, qr: &str, ttl: u64, error: &str) {
+        let me = client
+            .pn()
+            .map(|p| p.to_non_ad_string())
+            .unwrap_or_default();
+        let lid = client
+            .lid()
+            .map(|p| p.to_non_ad_string())
+            .unwrap_or_default();
+        let event = json!({"event":"status","state":state,"me":me,"lid":lid,"qr":qr,
+            "expires_at":if ttl>0 { time::now_secs_u64()+ttl } else { 0 },"error":error});
+        *self.status.lock().unwrap() = event.clone();
+        (self.emit)(event);
+    }
+
+    fn publish(&self, row: (Message, Vec<u8>), live: bool) -> Result<()> {
+        let m = &row.0;
+        let inserted = self.db.insert(std::slice::from_ref(&row), "", true)?;
+        if inserted == 0 {
+            return Ok(());
+        }
+        if m.kind == "reaction" {
+            self.db
+                .update(&m.chat, &m.reply_to, |item| item.reaction = m.text.clone())?;
+            (self.emit)(
+                json!({"event":"reaction","chat":m.chat,"sender":m.sender,"message_id":m.reply_to,"text":m.text}),
+            );
+        } else if live {
+            let mut event = serde_json::to_value(m)?;
+            event["event"] = "message".into();
+            (self.emit)(event);
+        } else {
+            (self.emit)(json!({"event":"changed","chat":m.chat}));
+        }
+        Ok(())
+    }
+
+    fn revoke(
+        &self,
+        mut message: Message,
+        body: &wa::Message,
+        alternate: Option<&str>,
+        live: bool,
+    ) -> Result<()> {
+        let protocol = &body.protocol_message;
+        if protocol.r#type != Some(wa::message::protocol_message::Type::REVOKE) {
+            return Ok(());
+        }
+        let Some(id) = protocol.key.id.as_ref().filter(|id| !id.is_empty()) else {
+            return Ok(());
+        };
+        message.kind = "revoke".into();
+        message.is_group = message.chat.ends_with("@g.us");
+        message.reply_to = id.clone();
+        let Some(path) = self.db.revoke(&message, alternate)? else {
+            return Ok(());
+        };
+        if !path.is_empty()
+            && let Ok(root) = self.dir.canonicalize()
+        {
+            let file = PathBuf::from(path);
+            let media = root.join("media");
+            if file.parent() == Some(media.as_path())
+                && media.canonicalize().ok().as_ref() == Some(&media)
+                && file
+                    .file_stem()
+                    .and_then(|n| n.to_str())
+                    .and_then(|n| n.strip_prefix("attachment-"))
+                    .is_some_and(|s| s.parse::<u64>().is_ok())
+            {
+                let _ = std::fs::remove_file(file);
+            }
+        }
+        if live {
+            let mut event = serde_json::to_value(message)?;
+            event["event"] = "message".into();
+            (self.emit)(event);
+        } else {
+            (self.emit)(json!({"event":"changed","chat":message.chat}));
+        }
+        Ok(())
+    }
+
+    fn event(&self, event: &Event, client: &Client) -> Result<()> {
+        let own = [client.pn(), client.lid()]
+            .into_iter()
+            .flatten()
+            .map(|j| j.to_non_ad_string())
+            .collect::<Vec<_>>();
+        let me = own.first().cloned().unwrap_or_default();
+        match event {
+            Event::Connected(_) => {
+                self.db.bind(&me)?;
+                self.set_state("online", client, "", 0, "");
+            }
+            Event::PairingQrCode(q) => {
+                self.set_state("qr", client, &q.code, q.timeout.as_secs(), "")
+            }
+            Event::PairSuccess(_) => self.set_state("connecting", client, "", 0, ""),
+            Event::LoggedOut(_) => {
+                self.set_state("logged_out", client, "", 0, "Device was unlinked")
+            }
+            Event::PairingQrCodesExhausted(_) => self.set_state(
+                "error",
+                client,
+                "",
+                0,
+                "QR code expired. Reconnect to request a new code",
+            ),
+            Event::PairError(_) => self.set_state("error", client, "", 0, "Pairing failed"),
+            Event::ClientOutdated(_) => {
+                self.set_state("error", client, "", 0, "Protocol update required")
+            }
+            Event::StreamReplaced(_) => {
+                self.set_state("error", client, "", 0, "Another session took over")
+            }
+            Event::Disconnected(_) | Event::ConnectFailure(_) => {
+                let current = self.status.lock().unwrap().clone();
+                if current["state"] != "logged_out" && current["state"] != "error" {
+                    self.set_state("offline", client, "", 0, "Connection unavailable");
+                }
+            }
+            Event::Messages(batch) => {
+                self.db.bind(&me)?;
+                for entry in batch.iter() {
+                    if entry.ephemeral_expiration.unwrap_or(0) > 0 || entry.edit_origin.is_some() {
+                        continue;
+                    }
+                    let i = &entry.info;
+                    let m = Message {
+                        chat: i.source.chat.to_non_ad_string(),
+                        sender: i.source.sender.to_non_ad_string(),
+                        from_me: i.source.is_from_me,
+                        message_id: i.id.to_string(),
+                        name: i.push_name.to_string(),
+                        timestamp: i.timestamp.as_secs(),
+                        ..Default::default()
+                    };
+                    let live = !i.is_offline && batch.origin == BatchOrigin::Live;
+                    if entry.message.protocol_message.is_set() {
+                        let alternate = i.source.sender_alt.as_ref().map(|j| j.to_non_ad_string());
+                        self.revoke(m, &entry.message, alternate.as_deref(), live)?;
+                    } else if let Some(row) = parse(m, &entry.message, &own) {
+                        self.publish(row, live)?;
+                    }
+                }
+            }
+            Event::HistorySync(sync) => {
+                self.db.bind(&me)?;
+                let mut stream = sync.stream();
+                while let Some(conversation) = stream.next_conversation()? {
+                    let chat = &conversation.id;
+                    if address(chat).is_err() {
+                        continue;
+                    }
+                    for chunk in conversation.messages.chunks(128) {
+                        let rows = chunk
+                            .iter()
+                            .filter_map(|item| {
+                                let web = item.message.as_option()?;
+                                if web.ephemeral_duration.unwrap_or(0) > 0
+                                    || web.ignore.unwrap_or(false)
+                                {
+                                    return None;
+                                }
+                                let key = &web.key;
+                                let from_me = key.from_me.unwrap_or(false);
+                                let sender = if from_me {
+                                    me.clone()
+                                } else {
+                                    key.participant
+                                        .clone()
+                                        .or_else(|| web.participant.clone())
+                                        .unwrap_or_else(|| chat.clone())
+                                };
+                                parse(
+                                    Message {
+                                        chat: chat.clone(),
+                                        sender,
+                                        from_me,
+                                        message_id: key.id.clone()?,
+                                        name: web.push_name.clone().unwrap_or_default(),
+                                        timestamp: web.message_timestamp?.try_into().ok()?,
+                                        starred: web.starred.unwrap_or(false),
+                                        ..Default::default()
+                                    },
+                                    web.message.as_option()?,
+                                    &own,
+                                )
+                            })
+                            .collect::<Vec<_>>();
+                        self.db.insert(
+                            &rows,
+                            conversation.name.as_deref().unwrap_or_default(),
+                            false,
+                        )?;
+                    }
+                }
+                (self.emit)(json!({"event":"history","progress":sync.progress()}));
+            }
+            Event::Receipt(r) => {
+                let state = match r.r#type {
+                    ReceiptType::Read | ReceiptType::Played => "read",
+                    ReceiptType::Delivered => "delivered",
+                    _ => return Ok(()),
+                };
+                let chat = r.source.chat.to_non_ad_string();
+                for id in &r.message_ids {
+                    if self.db.update(&chat, id.as_str(), |m| {
+                        if m.from_me && m.receipt != "read" {
+                            m.receipt = state.into();
+                        }
+                    })? {
+                        (self.emit)(
+                            json!({"event":"receipt","chat":chat,"message_id":id.as_str(),"state":state}),
+                        );
+                    }
+                }
+            }
+            Event::ChatPresence(p) => (self.emit)(
+                json!({"event":"typing","chat":p.source.chat.to_non_ad_string(),
+                "sender":p.source.sender.to_non_ad_string(),"state":format!("{:?}",p.state)}),
+            ),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn request(&self, req: Request, client: Option<&Arc<Client>>) -> Result<Value> {
+        let chat = req.chat.as_str();
+        let id = req.message_id.as_str();
+        let op = req.op.as_str();
+        let status = self.status.lock().unwrap().clone();
+        match op {
+            "status" => return Ok(status),
+            "chats" => return Ok(json!({"chats":self.db.chats()?})),
+            "messages" => {
+                address(chat)?;
+                return Ok(
+                    json!({"messages":self.db.messages(chat,&req.query,req.limit.unwrap_or(100),req.starred)?}),
+                );
+            }
+            "pin" | "archive" => {
+                address(chat)?;
+                self.db.update_chat(chat, |c| {
+                    if op == "pin" {
+                        c.pinned = req.enabled
+                    } else {
+                        c.archived = req.enabled
+                    }
+                })?;
+                return Ok(json!({}));
+            }
+            "star" => {
+                ensure!(
+                    self.db.update(chat, id, |m| m.starred = req.enabled)?,
+                    "Unknown message"
+                );
+                return Ok(json!({}));
+            }
+            "send" | "groups" | "members" | "reaction" | "download" | "read" | "typing" => (),
+            _ => bail!("Unknown operation"),
+        }
+        let client = client.context("Account is not connected")?;
+        ensure!(
+            status["state"] == "online" && client.is_logged_in(),
+            "Account is not connected"
+        );
+        let me = status["me"].as_str().context("Missing identity")?;
+        self.db.bind(me)?;
+        if op == "groups" {
+            let groups = client.groups().list_participating().await?;
+            let mut items = Vec::new();
+            for g in groups {
+                let addr = g.id.to_string();
+                let title = g.subject.unwrap_or_default();
+                self.db.update_chat(&addr, |c| c.name = title.clone())?;
+                items.push(json!({"chat":addr,"name":title,"count":g.participant_count}));
+            }
+            return Ok(json!({"groups":items}));
+        }
+        let jid = address(chat)?;
+        match op {
+            "send" => {
+                let ctx = quote(&self.db, &jid, &req.reply_to, &req.mentions)?;
+                let msg = prepare(client, &req.text, &req.path, &req.kind, ctx).await?;
+                let sent = client.send_message(jid, msg).await?;
+                let sent_id = sent.message_id.to_string();
+                let m = Message {
+                    chat: chat.into(),
+                    sender: me.to_owned(),
+                    message_id: sent_id.clone(),
+                    timestamp: time::now_secs(),
+                    from_me: true,
+                    receipt: "sent".into(),
+                    ..Default::default()
+                };
+                if let Some(row) = parse(m, &sent.message, &[])
+                    && self.publish(row, true).is_err()
+                {
+                    // The server may already have accepted this ID. Never suggest a resend.
+                    return Ok(
+                        json!({"message_id":sent_id,"warning":"Sent, but local history could not be updated"}),
+                    );
+                }
+                Ok(json!({"message_id":sent_id}))
+            }
+            "reaction" => {
+                let (original, _) = self.db.get(chat, id)?;
+                let sender = address(&original.sender)?;
+                let target = MessageRef::new(
+                    &jid,
+                    MessageId::new(id)?,
+                    original.is_group.then_some(&sender),
+                    original.from_me,
+                )?;
+                let sent = client.send_reaction(&target, &req.text).await?;
+                self.db.update(chat, id, |m| m.reaction = req.text)?;
+                Ok(json!({"message_id":sent.message_id.to_string()}))
+            }
+            "download" => {
+                let (m, wire) = self.db.get(chat, id)?;
+                let path = download(client, &self.dir, &m, &wire).await?;
+                self.db.update(chat, id, |msg| {
+                    msg.path = path.to_string_lossy().into_owned()
+                })?;
+                Ok(json!({"path":path}))
+            }
+            "members" => {
+                ensure!(chat.ends_with("@g.us"), "Choose a group");
+                let group = client.groups().fetch_metadata(&jid).await?;
+                let members=group.participants.iter().map(|p| json!({"jid":p.jid.to_non_ad_string(),"name":p.username.as_deref(),"admin":p.is_admin()})).collect::<Vec<_>>();
+                Ok(json!({"name":group.subject,"members":members}))
+            }
+            "typing" => {
+                if req.enabled {
+                    client.chatstate().send_composing(&jid).await?;
+                } else {
+                    client.chatstate().send_paused(&jid).await?;
+                }
+                Ok(json!({}))
+            }
+            "read" => {
+                let mut senders = BTreeMap::<String, Vec<String>>::new();
+                let messages = if id.is_empty() {
+                    self.db.messages(chat, "", 100, false)?
+                } else {
+                    vec![self.db.get(chat, id)?.0]
+                };
+                for m in messages {
+                    if !m.from_me {
+                        senders.entry(m.sender).or_default().push(m.message_id);
+                    }
+                }
+                for (sender, ids) in senders {
+                    let sender = if chat.ends_with("@g.us") {
+                        Some(address(&sender)?)
+                    } else {
+                        None
+                    };
+                    client
+                        .mark_as_read(
+                            &jid,
+                            sender.as_ref(),
+                            &ids.iter().map(String::as_str).collect::<Vec<_>>(),
+                        )
+                        .await?;
+                }
+                self.db.update_chat(chat, |c| c.unread = 0)?;
+                Ok(json!({}))
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+pub async fn run(
+    dir: PathBuf,
+    mut rx: mpsc::Receiver<Value>,
+    emit: Output,
+    offline: bool,
+) -> Result<()> {
+    std::fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let permissions = std::fs::metadata(&dir)?.permissions();
+        ensure!(
+            permissions.mode() & 0o022 == 0,
+            "Use a private profile directory without group or world write access"
+        );
+    }
+    let initial = json!({"event":"status","state":if offline {"offline"} else {"connecting"},"qr":"","me":"","lid":"","error":""});
+    emit(initial.clone());
+    let session = Arc::new(Session {
+        db: Store::open(&dir)?,
+        dir,
+        status: Mutex::new(initial),
+        emit: emit.clone(),
+    });
+    loop {
+        let handle = if offline {
+            None
+        } else {
+            let storage = SqliteStore::open(
+                session
+                    .dir
+                    .join("device.sqlite3")
+                    .to_str()
+                    .context("Invalid profile path")?,
+            )
+            .await?;
+            let handler = session.clone();
+            let bot = Bot::builder()
+                .with_backend(storage)
+                .with_event_delivery(EventDelivery::Ordered { capacity: 2048 })
+                .on_event(move |event, client| {
+                    let app = handler.clone();
+                    async move {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Err(e) = app.event(&event, &client) {
+                                app.set_state("error", &client, "", 0, &e.to_string());
+                            }
+                        })
+                        .await;
+                    }
+                })
+                .build()
+                .await?;
+            let client = bot.client();
+            session.set_state("connecting", &client, "", 0, "");
+            Some(bot.spawn())
+        };
+        let client = handle.as_ref().map(BotHandle::client);
+        let reconnect = loop {
+            let command = tokio::select! {
+                command = rx.recv() => match command {Some(c)=>c,None=>break false},
+                _ = tokio::signal::ctrl_c() => break false,
+                else => break false,
+            };
+            let id = command["id"].clone();
+            if !id.is_string() {
+                emit(json!({"id":null,"ok":false,"error":"Requests require a string id"}));
+                continue;
+            }
+            let result = match serde_json::from_value::<Request>(command) {
+                Ok(r) if r.op == "stop" || r.op == "reconnect" => {
+                    if r.op == "reconnect" && offline {
+                        emit(
+                            json!({"id":id,"ok":false,"error":"Restart without --offline to connect"}),
+                        );
+                        continue;
+                    }
+                    emit(json!({"id":id,"ok":true,"data":{}}));
+                    break r.op == "reconnect";
+                }
+                Ok(r) => match tokio::time::timeout(
+                    Duration::from_secs(100),
+                    Box::pin(session.request(r, client.as_ref())),
+                )
+                .await
+                {
+                    Ok(result) => result,
+                    Err(_) => Err(anyhow::anyhow!(
+                        "Operation timed out. Verify delivery before retrying"
+                    )),
+                },
+                Err(_) => Err(anyhow::anyhow!("Invalid request fields")),
+            };
+            emit(match result {
+                Ok(data) => json!({"id":id,"ok":true,"data":data}),
+                Err(e) => json!({"id":id,"ok":false,"error":e.to_string()}),
+            });
+        };
+        drop(client);
+        if let Some(handle) = handle {
+            let release = handle.client().store_release();
+            handle.shutdown().await.into_result()?;
+            if reconnect {
+                tokio::time::timeout(Duration::from_secs(12), release.wait())
+                    .await
+                    .context("Previous account is still closing")?;
+            }
+        }
+        if !reconnect {
+            return Ok(());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GROUP: &str = "100-200@g.us";
+    const ME: &str = "100@lid";
+    const FRIEND: &str = "200@lid";
+
+    fn fixture(id: &str, ts: i64, text: &str) -> (Message, Vec<u8>) {
+        parse(
+            Message {
+                chat: GROUP.into(),
+                sender: FRIEND.into(),
+                message_id: id.into(),
+                timestamp: ts,
+                ..Default::default()
+            },
+            &wa::Message::text(text),
+            &[],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn replay_is_local_and_duplicates_never_notify_twice() -> Result<()> {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let app = Session {
+            dir: PathBuf::new(),
+            db: Store::memory()?,
+            status: Mutex::new(Value::Null),
+            emit: Arc::new(move |v| sink.lock().unwrap().push(v)),
+        };
+        app.publish(fixture("a", 12, "New"), true)?;
+        app.publish(fixture("a", 12, "Duplicate"), true)?;
+        app.publish(fixture("b", 11, "Earlier"), false)?;
+        let events = events.lock().unwrap();
+        assert_eq!(events.iter().filter(|e| e["event"] == "message").count(), 1);
+        assert_eq!(events[0]["sender"], FRIEND);
+        assert_eq!(events[0]["is_group"], true);
+        let chats = app.db.chats()?;
+        assert_eq!(chats[0].preview, "New");
+        assert_eq!(chats[0].unread, 2);
+        assert_eq!(
+            app.db.messages(GROUP, "earlier", 100, false)?[0].message_id,
+            "b"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn quote_addresses_the_original_group_sender_and_new_mentions_only() -> Result<()> {
+        let store = Store::memory()?;
+        let mut context = wa::ContextInfo::default();
+        context.mentioned_jid = vec![ME.into()];
+        let body = wa::Message::text_with_context("@100", context);
+        let row = parse(
+            Message {
+                chat: GROUP.into(),
+                sender: FRIEND.into(),
+                message_id: "abc".into(),
+                ..Default::default()
+            },
+            &body,
+            &[ME.into()],
+        )
+        .unwrap();
+        assert!(row.0.mentioned_me);
+        store.insert(&[row], "Room", true)?;
+        let ctx = quote(&store, &address(GROUP)?, "abc", &[FRIEND.into()])?.unwrap();
+        assert_eq!(ctx.stanza_id.as_deref(), Some("abc"));
+        assert_eq!(ctx.participant.as_deref(), Some(FRIEND));
+        assert_eq!(ctx.mentioned_jid, [FRIEND]);
+        assert!(quote(&store, &address("123@g.us")?, "abc", &[]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn profile_identity_history_order_and_star_state_survive_edits() -> Result<()> {
+        let store = Store::memory()?;
+        store.bind(ME)?;
+        assert!(store.bind(FRIEND).is_err());
+        store.insert(
+            &[fixture("1", 20, "hello"), fixture("2", 21, "world")],
+            "Room",
+            false,
+        )?;
+        store.update(GROUP, "1", |m| m.starred = true)?;
+        assert_eq!(store.messages(GROUP, "", 1, true)?[0].text, "hello");
+        assert_eq!(store.messages(GROUP, "", 1, false)?[0].text, "world");
+        assert_eq!(store.chats()?[0].unread, 0);
+        assert!(address("status@broadcast").is_err());
+        assert!(address("123@newsletter").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_original_author_can_revoke_and_replays_do_not_restore_content() -> Result<()> {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let app = Session {
+            dir: PathBuf::new(),
+            db: Store::memory()?,
+            status: Mutex::new(Value::Null),
+            emit: Arc::new(move |v| sink.lock().unwrap().push(v)),
+        };
+        let row = fixture("target", 100, "original text");
+        app.db.insert(std::slice::from_ref(&row), "Room", false)?;
+        let ctx = quote(&app.db, &address(GROUP)?, "target", &[])?.unwrap();
+        let answer = parse(
+            Message {
+                chat: GROUP.into(),
+                message_id: "reply".into(),
+                sender: ME.into(),
+                from_me: true,
+                timestamp: 102,
+                ..Default::default()
+            },
+            &wa::Message::text_with_context("reply text", ctx),
+            &[],
+        )
+        .unwrap();
+        app.db.insert(&[answer], "Room", false)?;
+        let mut protocol = wa::Message::default();
+        let pm = protocol.protocol_message.get_or_insert_default();
+        pm.r#type = Some(wa::message::protocol_message::Type::REVOKE);
+        pm.key.get_or_insert_default().id = Some("target".into());
+        let mut event = Message {
+            chat: GROUP.into(),
+            sender: "300@lid".into(),
+            message_id: "withdraw".into(),
+            timestamp: 105,
+            ..Default::default()
+        };
+        app.revoke(event.clone(), &protocol, None, true)?;
+        assert!(app.db.get(GROUP, "target").is_ok());
+        event.sender = FRIEND.into();
+        app.revoke(event.clone(), &protocol, None, true)?;
+        app.revoke(event, &protocol, None, true)?;
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["event"], "message");
+        assert_eq!(events[0]["kind"], "revoke");
+        assert_eq!(events[0]["message_id"], "withdraw");
+        assert_eq!(events[0]["reply_to"], "target");
+        assert_eq!(app.db.insert(&[row], "Room", false)?, 0);
+        assert!(app.db.get(GROUP, "target").is_err());
+        assert!(
+            app.db
+                .messages(GROUP, "original text", 20, false)?
+                .is_empty()
+        );
+        let (reply, wire) = app.db.get(GROUP, "reply")?;
+        assert!(reply.quote.is_empty());
+        assert!(wire.context_info().unwrap().quoted_message.is_unset());
+        Ok(())
+    }
+
+    #[test]
+    fn view_once_and_disappearing_content_stay_out_of_the_index() {
+        let mut image = wa::Message::default();
+        image.image_message.get_or_insert_default().view_once = Some(true);
+        assert!(parse(fixture("id", 5, "message").0, &image, &[]).is_none());
+        let mut context = wa::ContextInfo::default();
+        context.expiration = Some(3600);
+        let message = wa::Message::text_with_context("temporary", context);
+        assert!(parse(fixture("id", 5, "message").0, &message, &[]).is_none());
+    }
+}

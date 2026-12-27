@@ -1,0 +1,13 @@
+name: astrbot_plugin_whatsapp_rust
+display_name: WhatsApp · Rust
+desc: Pair a personal WhatsApp account as a linked device. Requires the astrweave-whatsapp executable.
+version: 0.1.0
+category: platform_adapter
+views:
+  - name: devices
+    target: plugin_page
+    title: WhatsApp
+    description: Pair linked devices or check their connection.
+author: lazyalex616
+astrbot_version: ">=4.30.5,<5"
+repo: https://github.com/lazyalex616/AstrBot/tree/feat/whatsapp-rust/extensions/astrbot_plugin_whatsapp_rust

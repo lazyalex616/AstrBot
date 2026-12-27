@@ -1,0 +1,6 @@
+/target/
+*.redb
+*.redb.*
+*.sqlite3
+*.sqlite3-*
+/media/
