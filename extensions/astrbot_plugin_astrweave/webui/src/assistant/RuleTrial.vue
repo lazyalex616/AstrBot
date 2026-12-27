@@ -4,10 +4,15 @@ import { FlaskConical } from '@lucide/vue';
 import { tm } from '../i18n';
 import { assistantApi, type Preview, type Rule, type Trial } from './api';
 
-const props = defineProps<{ rule: Rule; invalid: boolean; disabled: boolean; modelAvailable: boolean }>();
+const props = defineProps<{ rule: Rule; invalid: boolean; disabled: boolean; modelAvailable: boolean; privateChat?: boolean }>();
 const emit = defineEmits<{ busy: [value: boolean] }>();
 const flags = ['private', 'mentioned', 'quoted'] as const;
 const trial = reactive<Trial>({ text: '', sender_id: '', private: false, mentioned: false, quoted: false });
+watch(() => props.privateChat, value => {
+  trial.private = !!value;
+  trial.mentioned = false;
+  trial.quoted = false;
+}, { immediate: true });
 const preview = ref<Preview>();
 const reply = ref('');
 const error = ref('');
@@ -44,6 +49,7 @@ async function run(mode: 'preview' | 'test') {
   <section class="aw-trial">
     <h3><FlaskConical :size="18" class="mr-1" />{{ tm('feature.testing') }}</h3>
     <p>{{ tm('trialScope') }}</p>
+    <p v-if="!rule.enabled">{{ tm('offPreview') }}</p>
     <v-textarea v-model="trial.text" :disabled="disabled" :label="tm('trialText')" maxlength="12000"
       variant="outlined" rows="3" auto-grow class="mt-4" hide-details />
     <v-text-field v-model.trim="trial.sender_id" :disabled="disabled" :label="tm('sender')" maxlength="512"

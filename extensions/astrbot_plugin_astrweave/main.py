@@ -44,6 +44,8 @@ class Main(star.Star):
     async def route(self, event: AstrMessageEvent):
         """Consume all managed events, including denied and disabled ones."""
         try:
+            if self.api.match_challenge(event):
+                return
             if event.get_extra("astrweave_recall_id") or event.get_message_type() in (
                 MessageType.GROUP_MESSAGE,
                 MessageType.FRIEND_MESSAGE,
@@ -56,6 +58,7 @@ class Main(star.Star):
 
     async def terminate(self):
         """Cancel pending output during plugin reload or shutdown."""
+        self.api.forget_match()
         self.context.registered_web_apis[:] = [
             entry
             for entry in self.context.registered_web_apis

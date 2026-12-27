@@ -187,7 +187,7 @@ def main():
                 child.terminate()
         for child in reversed(children):
             try:
-                child.wait(timeout=18)
+                child.wait(timeout=25)
             except subprocess.TimeoutExpired:
                 child.kill()
                 child.wait()

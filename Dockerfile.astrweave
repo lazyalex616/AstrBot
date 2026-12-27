@@ -36,4 +36,4 @@ COPY LICENSE /opt/astrweave/
 RUN sed -i 's/\r$//' /usr/local/bin/aw && chmod 755 /usr/local/bin/aw /usr/local/bin/agy && python -c 'import jwt,cryptography,qrcode,pypdf'
 EXPOSE 6185
 HEALTHCHECK --interval=30s --start-period=90s --timeout=5s CMD curl -fsS http://127.0.0.1:6185/ >/dev/null || exit 1
-ENTRYPOINT ["/usr/bin/tini","-g","--","python","/opt/astrweave/entry.py"]
+ENTRYPOINT ["/usr/bin/tini","--","python","/opt/astrweave/entry.py"]

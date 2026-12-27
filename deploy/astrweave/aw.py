@@ -4,11 +4,19 @@
 import argparse
 import json
 import os
+import platform
+import re
+import shutil
+import socket
+import subprocess
 import sys
 from pathlib import Path
 from urllib.parse import quote
 
-import httpx
+try:
+    import httpx
+except ImportError:
+    httpx = None
 
 ROOT = "/api/v1/plugins/extensions/astrbot_plugin_astrweave/assistant"
 PROVIDERS = "/api/v1/providers"
@@ -226,12 +234,128 @@ def _add_provider(body):
     return {"id": config["id"], "loaded": True}
 
 
+def _inspect(*args):
+    """Run only a fixed local diagnostic, keeping its errors out of CLI output."""
+    try:
+        result = subprocess.run(
+            args, capture_output=True, timeout=8, check=True, stdin=subprocess.DEVNULL
+        )
+        return result.stdout.decode("utf-8", errors="replace").strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _sleep_timeout(setting):
+    output = _inspect("powercfg.exe", "/query", "SCHEME_CURRENT", "SUB_SLEEP", setting)
+    values = re.findall(r"0[xX]([0-9A-Fa-f]{8})\s*$", output, re.MULTILINE)
+    if len(values) < 2:
+        return None
+    return int(values[-2], 16)
+
+
+def _docker_details():
+    """Never contact an inherited remote Docker context from a host check."""
+    host = os.environ.get("DOCKER_HOST", "").strip()
+    if not host or os.environ.get("DOCKER_CONTEXT"):
+        host = _inspect(
+            "docker",
+            "context",
+            "inspect",
+            "--format",
+            '{{(index .Endpoints "docker").Host}}',
+        )
+    if not (
+        host.startswith("unix:///") or host.lower().startswith("npipe:////./pipe/")
+    ):
+        return {"status": "unknown_or_remote_context_skipped"}
+    details = _inspect("docker", "info", "--format", "{{.OSType}}/{{.Architecture}}")
+    if not details:
+        return {"status": "unavailable_or_permission_denied"}
+    supported = details.lower() in {"linux/x86_64", "linux/amd64"}
+    images = _inspect(
+        "docker",
+        "image",
+        "ls",
+        "--filter",
+        "reference=astrbot-astrweave:local",
+        "--format",
+        "{{.ID}}",
+    )
+    instances = _inspect(
+        "docker", "ps", "-a", "--filter", "name=astrbot", "--format", "{{.ID}}"
+    )
+    volumes = _inspect(
+        "docker", "volume", "ls", "--filter", "name=astrweave", "--format", "{{.Name}}"
+    )
+    return {
+        "status": "linux_amd64"
+        if supported
+        else "check_architecture_or_container_mode",
+        "engine": details if re.fullmatch(r"[a-zA-Z0-9_/.-]+", details) else "unknown",
+        "image_tag_detected": bool(images),
+        "astrbot_named_containers_detected": bool(instances),
+        "bundle_volume_detected": bool(volumes),
+    }
+
+
+def preflight(port, inspect_docker):
+    """Summarize one candidate host. Never infer continuous availability from uptime."""
+    if not 1 <= port <= 65535:
+        raise SystemExit("Use a port between 1 and 65535.")
+    system = platform.system()
+    machine = platform.machine().lower()
+    check = {
+        "os": system,
+        "architecture": machine,
+        "native_x86_64": machine in {"x86_64", "amd64", "x64"},
+        "working_disk_free_gib": round(shutil.disk_usage(Path.cwd()).free / 2**30, 1),
+        "port": port,
+        "continuous_availability": "confirm_power_sleep_and_restart_with_owner",
+        "docker_cli": bool(shutil.which("docker")),
+        "docker": {"status": "not_checked"},
+        "inside_container": Path("/.dockerenv").exists()
+        or Path("/run/.containerenv").exists(),
+    }
+    if system == "Windows":
+        check["ac_idle_sleep_seconds"] = _sleep_timeout("STANDBYIDLE")
+        check["ac_idle_hibernate_seconds"] = _sleep_timeout("HIBERNATEIDLE")
+    if system == "Linux":
+        try:
+            memory = Path("/proc/meminfo").read_text(encoding="ascii")
+            if match := re.search(r"MemTotal:\s+(\d+) kB", memory):
+                check["memory_gib"] = round(int(match[1]) / 2**20, 1)
+        except OSError:
+            pass
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            sock.bind(("127.0.0.1", port))
+            check["loopback_bind_available"] = True
+    except OSError:
+        check["loopback_bind_available"] = False
+    if inspect_docker and check["docker_cli"]:
+        check["compose"] = _inspect("docker", "compose", "version", "--short") or None
+        check["docker"] = _docker_details()
+    return check
+
+
 def main():
     """Run one CLI operation and emit JSON on success."""
     parser = argparse.ArgumentParser(
         description="Manage AstrWeave with plugin scope. add-provider also needs provider scope. Supply JSON on stdin."
     )
     commands = parser.add_subparsers(dest="cmd", required=True)
+    inspect = commands.add_parser(
+        "preflight",
+        help="Check this candidate host before installation. No API key or httpx required.",
+    )
+    inspect.add_argument("--port", type=int, default=6185)
+    inspect.add_argument(
+        "--docker",
+        action="store_true",
+        help="Include the local Docker engine and possible name conflicts.",
+    )
     for name, desc in {
         "doctor": "Summarize runtime capabilities without chat content",
         "show": "Read rules, instructions and available resources",
@@ -245,7 +369,13 @@ def main():
         commands.add_parser(name, help=desc, description=desc)
     commands.add_parser("cancel", help="Cancel one pending job").add_argument("job_id")
     args = parser.parse_args()
-    if args.cmd in {"doctor", "show", "jobs"}:
+    if args.cmd == "preflight":
+        out = preflight(args.port, args.docker)
+    elif httpx is None:
+        raise SystemExit(
+            "Install httpx to use the assistant API, or run aw inside the bundle."
+        )
+    elif args.cmd in {"doctor", "show", "jobs"}:
         out = request("GET", ROOT)
         if (
             not {"revision", "enabled", "platforms", "providers", "jobs", "rules"}

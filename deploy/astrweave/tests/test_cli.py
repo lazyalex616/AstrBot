@@ -19,6 +19,50 @@ aw = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(aw)
 
 
+def test_preflight_does_not_query_remote_docker_or_require_httpx(monkeypatch, capsys):
+    calls = []
+
+    def inspect(*args):
+        calls.append(args)
+        if args[0] == "powercfg.exe":
+            return "AC: 0x00000384\nDC: 0x00000000"
+        if "context" in args:
+            return "ssh://unrelated.example"
+        return "2.40"
+
+    monkeypatch.setattr(aw, "_inspect", inspect)
+    monkeypatch.setattr(aw.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(aw.shutil, "which", lambda name: "docker")
+    monkeypatch.setattr(aw, "httpx", None)
+    monkeypatch.setenv("DOCKER_CONTEXT", "remote")
+    monkeypatch.setenv("DOCKER_HOST", "unix:///var/run/docker.sock")
+    monkeypatch.setattr(sys, "argv", ["aw", "preflight", "--port", "16185", "--docker"])
+    aw.main()
+    data = json.loads(capsys.readouterr().out)
+    assert data["docker"]["status"] == "unknown_or_remote_context_skipped"
+    assert not any("info" in row for row in calls)
+    assert data["ac_idle_sleep_seconds"] == 900 and data["port"] == 16185
+    assert "unrelated" not in str(data)
+
+
+def test_preflight_reports_conflicts_without_reporting_names(monkeypatch):
+    monkeypatch.delenv("DOCKER_CONTEXT", raising=False)
+    monkeypatch.setenv("DOCKER_HOST", "unix:///var/run/docker.sock")
+    replies = {
+        "info": "linux/aarch64",
+        "ps": "example",
+        "volume": "private-volume",
+        "image": "existing",
+    }
+    monkeypatch.setattr(aw, "_inspect", lambda *args: replies[args[1]])
+    data = aw._docker_details()
+    assert data["status"] == "check_architecture_or_container_mode"
+    assert data["image_tag_detected"] and data["bundle_volume_detected"]
+    assert "private-volume" not in str(data)
+    with pytest.raises(SystemExit):
+        aw.preflight(0, False)
+
+
 @pytest.fixture
 def cli(monkeypatch, tmp_path, capsys):
     monkeypatch.setenv("ASTRBOT_ROOT", str(tmp_path))

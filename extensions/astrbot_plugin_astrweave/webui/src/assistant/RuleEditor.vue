@@ -3,8 +3,9 @@ import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import { ArrowLeft, Check, Plus } from '@lucide/vue';
 import RuleTrial from './RuleTrial.vue';
+import RecentSessions from './RecentSessions.vue';
 import { tm } from '../i18n';
-import { assistantApi, type Assistant, type Rule } from './api';
+import { assistantApi, type Assistant, type RecentSession, type Rule } from './api';
 
 const props = defineProps<{ assistant: Assistant; disabled: boolean }>();
 const emit = defineEmits<{
@@ -18,6 +19,8 @@ const confirm = inject<(options: { message: string }) => Promise<boolean>>('$con
 const draft = ref<Rule>();
 const previous = ref('');
 const selected = ref(-1);
+const manual = ref(false);
+const matched = ref<RecentSession>();
 const showEditor = ref(false);
 const message = ref('');
 const error = ref('');
@@ -48,6 +51,8 @@ const validation = computed(() => {
 
 function select(index: number, open = true) {
   selected.value = index;
+  manual.value = false;
+  matched.value = undefined;
   const original = props.assistant.rules[index];
   draft.value = original ? JSON.parse(JSON.stringify(original)) : {
     platform_id: candidates.value[0] || '', session_id: '', enabled: false, mode: 'mention',
@@ -77,6 +82,29 @@ async function choose(index: number) {
   editor.value?.scrollIntoView({ block: 'start' });
 }
 
+async function chooseSession(session: RecentSession) {
+  if (props.disabled || session.platform_id !== 'aw_whatsapp' || !session.session_id || session.session_id === '*') return;
+  const index = props.assistant.rules.findIndex(item =>
+    item.platform_id === session.platform_id && item.session_id === session.session_id);
+  if (index >= 0) {
+    if (index !== selected.value && dirty.value && !await confirm({ message: tm('discard') })) return;
+    if (index !== selected.value) select(index);
+  } else {
+    if (selected.value >= 0) {
+      if (dirty.value && !await confirm({ message: tm('discard') })) return;
+      const provider = draft.value?.provider_id;
+      select(-1);
+      if (provider) draft.value!.provider_id = provider;
+    }
+    draft.value!.platform_id = session.platform_id;
+    draft.value!.session_id = session.session_id;
+  }
+  manual.value = false;
+  matched.value = session;
+  await nextTick();
+  editor.value?.querySelector('.aw-target')?.scrollIntoView({ block: 'nearest' });
+}
+
 function protect(event: BeforeUnloadEvent) {
   event.preventDefault();
   event.returnValue = '';
@@ -90,8 +118,11 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', protect));
 watch(() => [route.query.index, route.query.new], () => {
   const index = Number(route.query.index);
   const pick = Number.isInteger(index) && props.assistant.rules[index];
-  select(route.query.new || !props.assistant.rules.length ? -1 : pick ? index : 0,
-    !!(route.query.focus || route.query.new || pick || !props.assistant.rules.length));
+  const firstExact = props.assistant.rules.findIndex(r => r.session_id !== '*');
+  const whatsappRule = props.assistant.rules.findIndex(rule => rule.platform_id === 'aw_whatsapp');
+  const first = route.query.focus && firstExact < 0 && props.assistant.rules.length
+    ? Math.max(0, whatsappRule) : firstExact;
+  select(route.query.new ? -1 : pick ? index : first, !!(route.query.focus || route.query.new || pick || first < 0));
   nextTick(() => {
     const key = route.query.focus;
     if (key === "testing" || key === "instructions" || key === "abilities") {
@@ -112,6 +143,10 @@ async function submit(action: 'save' | 'delete' | 'clear') {
   if (action === 'save' && (validation.value || conflict.value || !dirty.value)) return;
   if (action !== 'save' && selected.value < 0) return;
   if (action === 'clear' && dirty.value) return;
+  const original = props.assistant.rules[selected.value];
+  if (action === 'save' && value.enabled && value.session_id.trim() === '*' &&
+    (!original?.enabled || original.session_id !== '*' || original.platform_id !== value.platform_id.trim()) &&
+    !await confirm({ message: tm('confirmWildcard', { platform: value.platform_id.trim() }) })) return;
   const prompt = action === 'delete' ? 'confirmDelete' : action === 'clear'
     ? value.session_id === '*' ? 'confirmClearAll' : 'confirmClear' : '';
   if (prompt) {
@@ -191,8 +226,17 @@ async function reload() {
       </div>
       <p v-if="!assistant.enabled">{{ tm('pausedHint') }}</p>
       <p v-if="dirty" class="mt-1">{{ tm('saveBeforeLeaving') }}</p>
+      <RecentSessions v-if="selected < 0 || draft.platform_id === 'aw_whatsapp'" :draft="draft"
+        :rules="assistant.rules" :disabled="disabled" @choose="chooseSession" />
+      <div class="aw-target">
+        <p v-if="draft.session_id === '*'" class="aw-warning">{{ tm('wildcardScope') }}</p>
+        <strong v-else-if="draft.session_id">{{ draft.platform_id }} · {{ draft.session_id }}</strong>
+        <v-btn variant="text" rounded="pill" size="small" :disabled="disabled" @click="manual = !manual">
+          {{ tm(manual ? 'hideManual' : 'manual') }}
+        </v-btn>
+      </div>
       <v-form :disabled="disabled" @submit.prevent>
-        <div class="aw-fields">
+        <div v-if="manual" class="aw-fields">
           <v-combobox v-model="draft.platform_id" :items="candidates" :label="tm('platform_id')"
             :return-object="false" hide-details variant="outlined" maxlength="512" />
           <v-text-field v-model.trim="draft.session_id" :label="tm('session_id')" maxlength="512"
@@ -238,7 +282,7 @@ async function reload() {
             :label="tm('timeout')" variant="outlined" hide-details />
         </div>
       </v-form>
-      <RuleTrial :key="selected" class="testing" :rule="draft" :disabled="disabled" :invalid="!!validation"
+      <RuleTrial :key="selected" :private-chat="matched?.private" class="testing" :rule="draft" :disabled="disabled" :invalid="!!validation"
         :model-available="assistant.providers.includes(draft.provider_id)" @busy="emit('busy', $event)" />
       <div v-if="selected >= 0" class="aw-actions">
         <v-btn color="error" variant="text" rounded="pill" :disabled="disabled || dirty" @click="submit('clear')">

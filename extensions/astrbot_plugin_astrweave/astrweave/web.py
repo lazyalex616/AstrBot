@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
+import secrets
+import time
 from dataclasses import asdict
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -54,11 +57,148 @@ class AssistantAPI:
 
     def __init__(self, context: Context):
         self.context = context
+        self._match = None
+        self._expiry = None
+
+    def forget_match(self):
+        """Discard the owner's temporary challenge and matched destination."""
+        if self._expiry is not None:
+            self._expiry.cancel()
+        self._expiry = self._match = None
+
+    def _linked_account(self):
+        adapter = self.context.get_platform_inst("aw_whatsapp")
+        if not adapter or adapter.meta().name != "astrweave_whatsapp":
+            return None
+        info = adapter.connection
+        return info.get("me") if info.get("state") == "online" else None
+
+    async def recent(self, body=None):
+        """Expose only an explicitly matched live conversation to the dashboard owner."""
+        if request.username.startswith(API_KEY_USERNAME_PREFIX):
+            return error_response("Dashboard owner required", status_code=403)
+        account = self._linked_account()
+        if request.method == "POST":
+            if body not in ({}, {"source": "chats"}):
+                return error_response(
+                    "Expected an empty object or chats source", status_code=422
+                )
+            if not account:
+                self.forget_match()
+                return error_response("Connect WhatsApp first", status_code=409)
+            if body == {"source": "chats"}:
+                adapter = self.context.get_platform_inst("aw_whatsapp")
+                generation = getattr(adapter, "generation", None)
+                async with asyncio.timeout(10):
+                    result = await adapter.request("chats", limit=20)
+                if (
+                    account != self._linked_account()
+                    or adapter is not self.context.get_platform_inst("aw_whatsapp")
+                    or generation != getattr(adapter, "generation", None)
+                ):
+                    return error_response("Linked account changed", status_code=409)
+                sessions = []
+                for row in result.get("chats", [])[:20]:
+                    jid = row.get("chat", "")
+                    if not re.fullmatch(
+                        r"(?:[0-9]+@(?:s\.whatsapp\.net|lid)|[0-9]+(?:-[0-9]+)?@g\.us)",
+                        jid,
+                    ) or jid in {account, adapter.connection.get("lid")}:
+                        continue
+                    sessions.append(
+                        {
+                            "platform_id": "aw_whatsapp",
+                            "session_id": jid,
+                            "name": str(row.get("name") or "")[:100],
+                            "private": not jid.endswith("@g.us"),
+                            "received_at": int(row.get("timestamp", 0)),
+                        }
+                    )
+                return _ok({"code": "", "expires_at": 0, "sessions": sessions})
+            self.forget_match()
+            self._match = {
+                "account": account,
+                "code": f"AW-{secrets.randbelow(1000000):06d}",
+                "expires_at": int(time.time()) + 300,
+                "sessions": [],
+            }
+            self._expiry = asyncio.get_running_loop().call_later(300, self.forget_match)
+        match = self._match
+        if (
+            not match
+            or match["account"] != account
+            or match["expires_at"] <= time.time()
+        ):
+            self.forget_match()
+            return _ok({"code": "", "expires_at": 0, "sessions": []})
+        return _ok({k: match[k] for k in ("code", "expires_at", "sessions")})
+
+    def match_challenge(self, event):
+        """Consume the pairing message before AI, memory or automatic replies."""
+        match = self._match
+        if (
+            not match
+            or event.get_platform_id() != "aw_whatsapp"
+            or event.get_platform_name() != "astrweave_whatsapp"
+        ):
+            return False
+        if (
+            match["expires_at"] <= time.time()
+            or match["account"] != self._linked_account()
+        ):
+            self.forget_match()
+            return False
+        raw = event.message_obj.raw_message
+        if (
+            not isinstance(raw, dict)
+            or str(raw.get("text", "")).strip().upper() != match["code"]
+        ):
+            return False
+        from .turn import room_for
+
+        room = room_for(event)
+        if (
+            match["sessions"]
+            or not room.session_id
+            or room.session_id == "*"
+            or raw.get("chat") != room.session_id
+            or room.account != match["account"]
+            or getattr(event, "platform", None)
+            is not self.context.get_platform_inst("aw_whatsapp")
+            or raw.get("kind", "text") != "text"
+            or getattr(event, "generation", None)
+            != getattr(event.platform, "generation", None)
+            or any(raw.get(k) for k in ("from_me", "historical", "is_history"))
+            or not event.get_sender_id()
+            or event.get_sender_id() == room.account
+        ):
+            return True
+        match["sessions"].append(
+            {
+                "platform_id": room.platform_id,
+                "session_id": room.session_id,
+                "private": room.private,
+                "received_at": int(time.time()),
+            }
+        )
+        return True
 
     def register(self):
         """Register the same routes for plugin views and authenticated HTTP clients."""
         root = f"/{PLUGIN_NAME}/assistant"
         routes = (
+            (
+                "/recent",
+                "GET",
+                self.recent,
+                "Read the owner's matched WhatsApp test session",
+            ),
+            (
+                "/recent",
+                "POST",
+                self.recent,
+                "Start a temporary WhatsApp session challenge",
+            ),
             (
                 "",
                 "GET",

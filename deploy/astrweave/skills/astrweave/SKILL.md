@@ -1,9 +1,20 @@
 ---
 name: astrweave
-description: Configure, debug and tune AstrWeave Assistant (星织助手) on AstrBot using the aw CLI. Use for platform routing, persona and model selection, trigger previews, tools, memory, drawing and stuck jobs.
+description: Help a beginner install AstrWeave Assistant (星织助手) on a NAS, PC or VPS, pair personal WhatsApp, select Gemini through Google AI Pro, and debug AstrBot rules and jobs with aw.
 ---
 
 # AstrWeave operations
+
+## When starting from zero
+
+Follow the [Chinese installation guide](../../README.md) on the `astrweave-bundle` branch. Ask one question at a time. Do not ask the user to diagnose infrastructure for you.
+
+1. Establish whether your shell is local, remote or disposable. Consider the current Windows machine, existing NAS, other always-on home computers and an existing VPS separately. Check only user-confirmed devices or authorized inventory. A mapped drive or a router lease is a lead. Unknown devices, unknown billing and unknown uptime stay unverified. Do not scan subnets, rent servers or change power settings during discovery.
+2. Run `python deploy/astrweave/aw.py preflight --docker` on each authorized candidate. This command needs neither httpx nor an API key. It checks the current host, selected local Docker engine, conflicts and loopback bind. The check never contacts a remote Docker context. Use `--port 16185` to check an alternative host port. Check container disk capacity separately. On Windows, check lid closure, sleep, hibernation, Docker Desktop sign-in dependence and unattended recovery. Recommend a known Linux amd64 container host and wait for host selection. Avoid overwriting existing names, volumes, image tags or ports.
+3. Build from the bundle checkout or load a verified image. Use `compose.astrweave.yaml`. For remote hosts use an existing trusted HTTPS route or an SSH tunnel to the loopback publication. Verify the URL from the browser's machine. Keep dashboard access private. The owner controls first login, phone linking and Google authorization.
+4. Pair the user's personal WhatsApp under Connections. Wait for the online state and a linked device on the phone. For a stored account, try reconnecting first. A confirmed phone unlink requires an explicit link of the original account. Use a separate instance for a different account. Let the owner choose a recently synced chat, or match one live test message using a five-minute code from another account. The short code identifies a chat only. Never use a wildcard to compensate for a missing chat ID.
+5. The bundle includes the Antigravity ACP plugin and Google CLI. Never accept an account notice for the user or request login secrets. The user checks the subscription identity in Google, completes the sign-in in the initiating browser, and chooses a specific Gemini Pro entry from the current catalog. Use the returned provider ID. Do not assume a fixed name, switch the global model or enable overages. Distinguish account plan, ACP verification, available quota and actual inference. The model name alone cannot prove plan entitlement. A restart or expiration of the short verification window may require a catalog recheck.
+6. Keep the main switch off in a new installation. Preview an enabled draft with and without a trigger. Only after the user agrees to spend quota, run one isolated trial against the chosen provider. Confirm the exact conversation before saving or enabling automatic replies. Verify delivery only with authorization. Hand back the actual URL, pause control and observed results for each stage. Preserve existing working services.
 
 Use `aw` in the bundle, or `python deploy/astrweave/aw.py` with httpx from the checkout. The server defaults to loopback port 6185. For a remote instance, set `ASTRBOT_URL` to its verified HTTPS origin. Read an AstrBot key with plugin scope through `ASTRBOT_API_KEY_FILE` or an injected `ASTRBOT_API_KEY`. Keep secrets, chats and personal identifiers out of transcripts. Pairing uses the dashboard owner's browser. Never request cookies, QR payloads, approval codes or callback URLs in chat.
 

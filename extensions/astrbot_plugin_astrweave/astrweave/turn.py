@@ -122,6 +122,9 @@ class Turn(BaseAgentRunHooks):
         if self.event.get_platform_name() == "astrweave_whatsapp" and (
             not isinstance(connection, dict)
             or connection.get("me") != self.room.account
+            or connection.get("state") != "online"
+            or getattr(self.event, "generation", None)
+            != getattr(self.adapter, "generation", None)
         ):
             raise asyncio.CancelledError
         if (

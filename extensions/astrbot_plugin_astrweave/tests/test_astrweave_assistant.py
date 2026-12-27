@@ -326,6 +326,11 @@ async def test_authenticated_settings_reject_stale_writers_and_hide_credentials(
         assert (await client.get(url, headers=agent)).status_code == 403
         key.scopes = ["plugin"]
         assert (await client.get(url, headers=agent)).status_code == 200
+        for method in ("GET", "POST"):
+            assert (
+                await client.request(method, url + "/recent", headers=agent, json={})
+            ).status_code == 403
+        assert (await client.post(url + "/recent", json={})).status_code == 409
         result = await client.get(url)
         assert result.json()["data"]["providers"] == ["offline"]
         assert "must-stay-private" not in result.text
@@ -467,7 +472,7 @@ async def test_account_replaced_before_delivery(assistant):
     state, provider, context = assistant
     configure(state)
     adapter = context.platform_manager.platform_insts[0]
-    adapter.connection = {"me": "bot"}
+    adapter.connection = {"me": "bot", "state": "online"}
     event = incoming()
     event.platform_meta.name = "astrweave_whatsapp"
 
@@ -479,6 +484,75 @@ async def test_account_replaced_before_delivery(assistant):
     await handle_event(context, state, event)
     event.send.assert_not_awaited()
     assert next(iter(state.jobs.values())).state == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_whatsapp_challenge_matches_once_without_invoking_agent(
+    assistant, monkeypatch
+):
+    from extensions.astrbot_plugin_whatsapp_rust.adapter import WhatsAppAdapter
+
+    state, provider, context = assistant
+    adapter = WhatsAppAdapter(
+        {"id": "aw_whatsapp", "astrweave_managed": True}, {}, asyncio.Queue()
+    )
+    context.platform_manager.platform_insts.append(adapter)
+    adapter.connection = {
+        "state": "online",
+        "me": "123@s.whatsapp.net",
+        "lid": "222@lid",
+    }
+    plugin = main.Main(context)
+    req = SimpleNamespace(username="test", method="POST")
+    monkeypatch.setattr(astrweave, "request", req)
+    monkeypatch.setattr(astrweave, "_ok", lambda item: item)
+    first = await plugin.api.recent({})
+    match = await plugin.api.recent({})
+    assert match["code"] and not match["sessions"]
+    for i, text in enumerate(
+        ["unrelated", first["code"], match["code"], match["code"]]
+    ):
+        await adapter.incoming(
+            {
+                "chat": f"{100 + i}@g.us",
+                "sender": "333@lid",
+                "message_id": str(i + 1),
+                "text": text,
+            }
+        )
+        event = adapter._event_queue.get_nowait()
+        assert main.ManagedConversation().filter(event, {})
+        await plugin.route(event)
+        assert event.is_stopped()
+    req.method = "GET"
+    result = await plugin.api.recent()
+    assert [s["session_id"] for s in result["sessions"]] == ["102@g.us"]
+    assert "333@lid" not in str(result) and "unrelated" not in str(result)
+    assert not state.jobs and not provider.calls
+    req.method = "POST"
+    adapter.request = AsyncMock(
+        return_value={
+            "chats": [
+                {"chat": "101@g.us", "name": "Weekend", "preview": "private text"},
+                {"chat": "222@lid"},
+                {"chat": "123@s.whatsapp.net"},
+                {"chat": "*"},
+                {"chat": "333@lid"},
+            ]
+        }
+    )
+    chats = await plugin.api.recent({"source": "chats"})
+    assert [c["session_id"] for c in chats["sessions"]] == ["101@g.us", "333@lid"]
+    assert "private text" not in str(chats) and chats["sessions"][1]["private"]
+    req.method = "GET"
+    adapter.connection["me"] = "444@lid"
+    assert not (await plugin.api.recent())["sessions"]
+    req.method = "POST"
+    result = await plugin.api.recent({})
+    req.method = "GET"
+    monkeypatch.setattr(astrweave.time, "time", lambda: result["expires_at"] + 1)
+    assert not (await plugin.api.recent())["code"]
+    await plugin.terminate()
 
 
 @pytest.mark.asyncio

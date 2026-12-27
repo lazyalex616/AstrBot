@@ -4,7 +4,7 @@ import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute } from 'vue-router';
 import { Activity, ArrowRight, Boxes, Cable, ChevronRight, LayoutGrid, Plus,
   RefreshCw, SlidersHorizontal, Sparkles, FlaskConical, MessageSquareText, Wrench } from '@lucide/vue';
 import { locale, tm } from '../i18n';
-import { assistantApi, channels, type Assistant, type Connections, type Job } from './api';
+import { assistantApi, channels, connectionLabel, type Assistant, type Connections, type Job } from './api';
 import RuleEditor from './RuleEditor.vue';
 import ConnectPane from './ConnectPane.vue';
 import ChannelIcon from './ChannelIcon.vue';
@@ -39,7 +39,7 @@ const next = computed(() => {
   if (!assistant.value) return null;
   if (!assistant.value.platforms.length) return 'platform';
   if (!assistant.value.providers.length) return 'model';
-  if (!assistant.value.rules.length) return 'create';
+  if (!assistant.value.rules.some(rule => rule.session_id !== '*' || rule.enabled)) return 'create';
   if (!assistant.value.enabled) return 'paused';
   return assistant.value.rules.some(rule => rule.enabled) ? 'active' : 'inactive';
 });
@@ -71,7 +71,7 @@ async function refresh() {
       if (current !== generation) return;
       const safe: Connections = {};
       for (const kind of channels) {
-        if (data[kind]) safe[kind] = { state: data[kind]!.state };
+        if (data[kind]) safe[kind] = { state: data[kind]!.state, stage: data[kind]!.stage };
       }
       connections.value = safe;
       connectionFailed.value = false;
@@ -189,7 +189,7 @@ onBeforeUnmount(() => {
             <ChannelIcon :kind="kind" />
             <span>{{ tm(`name.${kind}`) }}</span>
             <small :class="{ 'aw-online': connections[kind]?.state === 'online' }">
-              {{ tm(`state.${(connections[kind]?.state || (loading ? 'loading' : 'unknown'))}`) }}
+              {{ tm(!connections[kind] && loading ? 'state.loading' : connectionLabel(kind, connections[kind])) }}
             </small>
             <ChevronRight :size="17" />
           </RouterLink>
@@ -221,17 +221,18 @@ onBeforeUnmount(() => {
         </RouterLink>
       </section>
     </template>
-    <ConnectPane v-else-if="view === 'connect'" />
+    <ConnectPane v-else-if="view === 'connect'" :providers="assistant?.providers ?? []" :loading="loading" @refresh="refresh" />
     <section v-else-if="view === 'models' && assistant" class="aw-split aw-models">
       <aside class="aw-panel">
         <h2>{{ tm('modelSetup') }}</h2>
         <p class="mt-3">{{ tm('providerGuide') }}</p>
-        <v-btn to="/assistant?view=connect&kind=chatgpt" class="mt-4" rounded="pill" variant="tonal" color="primary">
+        <v-btn to="/assistant?view=connect&kind=gemini" class="mt-4" rounded="pill" variant="tonal" color="primary">
           {{ tm('subscriptions') }}
         </v-btn>
       </aside>
       <div class="aw-panel">
         <h2>{{ tm('availableModels') }}</h2>
+        <p class="mt-2">{{ tm('catalogHint') }}</p>
         <p class="mt-3" v-if="!assistant.providers.length">{{ tm('emptyModels') }}</p>
         <div v-for="provider in assistant.provider_details" class="aw-row aw-job" :key="provider.id">
           <div>

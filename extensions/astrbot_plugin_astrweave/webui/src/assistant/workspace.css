@@ -210,3 +210,40 @@ body { margin: 0; }
   .aw-tabs { flex-wrap: wrap; }
   .aw-tabs a { flex: 1 1 auto; padding-inline: 5px; }
 }
+.aw-url label { display: grid; gap: 8px; width: 100%; }
+.aw-url label input { min-width: 0; }
+.aw-catalog { width: 100%; min-width: 0; text-align: left; }
+.aw-catalog .v-radio { min-height: 54px; border-bottom: 1px solid var(--aw-line); }
+.aw-catalog .v-label { flex: 1; overflow-wrap: anywhere; }
+.aw-catalog small, .aw-match small { display: block; font-size: .8rem; }
+.aw-steps .v-checkbox { text-align: left; }
+.aw-steps .v-checkbox .v-label { font-size: .9rem; line-height: 1.6; }
+.aw-steps .v-btn { max-width: 100%; white-space: normal; height: auto; min-height: 42px; }
+.aw-steps .v-btn__content { padding-block: 6px; }
+.aw-recent { padding: 14px 16px; margin-top: 14px; border-radius: 16px; background: var(--aw-tone); }
+.aw-form .aw-recent .aw-line { display: grid; grid-template-columns: minmax(0, 1fr) 40px; gap: 4px; }
+.aw-recent .aw-line h3 { margin: 0; }
+.aw-matches { max-height: min(38dvh, 380px); overflow-y: auto; padding: 0 4px 4px; margin-inline: -4px; }
+.aw-matches .aw-match:focus-visible { outline-offset: -2px; }
+.aw-recent p { font-size: .875rem; }
+.aw-match, .aw-code, .aw-target { display: flex; gap: 10px; align-items: center; margin-top: 10px; }
+.aw-code, .aw-target { flex-wrap: wrap; justify-content: space-between; }
+.aw-code strong { font-size: 1.3rem; letter-spacing: .06em; font-variant-numeric: tabular-nums; user-select: all; }
+.aw-match { width: 100%; padding: 12px; border-radius: 12px; text-align: left; background: var(--aw-tint); }
+.aw-match > span:first-of-type { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.aw-match > span:last-child { color: var(--aw-accent); font-weight: 600; }
+.aw-target > strong { max-width: 100%; }
+.aw-target .aw-warning { padding-left: 10px; border-left: 3px solid rgb(var(--v-theme-warning)); }
+@container workspace (width < 600px) {
+  .aw-connect .aw-list { padding: 10px; }
+  .aw-connect .aw-select { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .aw-connect .aw-select .aw-icon { display: none; }
+  .aw-connect .aw-links { padding-block: 8px 0; margin-top: 4px; }
+  .aw-connect .aw-links a { display: none; }
+  .aw-steps { margin-top: 16px; }
+}
+@container editor (width < 430px) {
+  .aw-recent { padding: 10px; }
+  .aw-recent .aw-actions > .v-btn { width: 100%; white-space: normal; min-height: 42px; height: auto; }
+  .aw-match { padding: 10px; gap: 6px; flex-wrap: wrap; }
+}

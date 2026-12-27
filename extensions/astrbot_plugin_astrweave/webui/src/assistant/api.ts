@@ -46,9 +46,46 @@ export type Pairing = {
   qr?: string;
   url?: string;
   code?: string;
+  expires_at?: number;
+  stage?: 'risk' | 'login' | 'waiting' | 'checking' | 'select' | 'ready' | 'expired' | 'failed' | 'busy';
+  owned?: boolean;
+  risk_version?: number;
+  terms_url?: string;
+  acknowledged?: boolean;
+  models?: {id: string; label: string; pro: boolean}[];
+  model?: string;
+  provider_id?: string;
+  tools?: boolean;
+  tools_available?: boolean;
+  quota?: {state: string; remaining_percent?: number; reset_at?: string};
   message?: string;
 };
 export type Connections = Partial<Record<Channel, Pairing>>;
+
+export type RecentSession = {
+  platform_id: string;
+  session_id: string;
+  private: boolean;
+  received_at: number;
+  name?: string;
+};
+
+export type Recent = {
+  code: string;
+  expires_at: number;
+  sessions: RecentSession[];
+};
+
+export function connectionLabel(kind: Channel, account?: Pairing) {
+  if (!account) return 'state.unknown';
+  if (account.state === 'unavailable') return 'state.unavailable';
+  if (kind === 'gemini' && account.stage === 'login' && account.state !== 'pending') {
+    return account.provider_id ? 'configured' : 'loginRequired';
+  }
+  if (kind === 'gemini' && account.stage) return 'googleStage.' + account.stage;
+  if ((kind === 'chatgpt' || kind === 'gemini') && account.state === 'online') return 'configured';
+  return 'state.' + account.state;
+}
 
 export type Trial = {
   text: string;
@@ -79,7 +116,13 @@ export const assistantApi = {
     request('assistant/memory/clear', { platform_id, session_id }),
   cancel: (id: string) => request('assistant/jobs/' + encodeURIComponent(id) + '/cancel', {}),
   status: () => request<Connections>('connect/status'),
-  start: (kind: Channel) => request<Pairing>('connect/start', { kind }),
+  start: (kind: Channel, options?: { accepted: true; risk_version: number } | { relogin: true }) =>
+    request<Pairing>('connect/start', { kind, ...options }),
+  selectModel: (model: string, tools: boolean) =>
+    request<Pairing>('connect/complete', { kind: 'gemini', model, tools }),
+  recent: () => request<Recent>('assistant/recent'),
+  match: () => request<Recent>('assistant/recent', {}),
+  chats: () => request<Recent>('assistant/recent', { source: 'chats' }),
   complete: (kind: Channel, value: string) => request<Pairing>('connect/complete', { kind, value }),
   preview: (rule: Rule, trial: Trial) =>
     request<Preview>('assistant/preview', { rule, ...trial }),
