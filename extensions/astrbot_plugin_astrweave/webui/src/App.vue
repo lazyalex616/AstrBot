@@ -19,14 +19,14 @@ function close(value = false) {
 <template>
   <v-app>
     <RouterView />
-    <v-dialog :model-value="!!prompt" max-width="420" @update:model-value="close(false)">
+    <v-dialog :model-value="!!prompt" max-width="420" aria-labelledby="confirmTitle" aria-describedby="confirmMessage" @update:model-value="close(false)">
       <v-card>
-        <v-card-title>{{ tm('confirm') }}</v-card-title>
-        <v-card-text>{{ prompt }}</v-card-text>
+        <v-card-title id="confirmTitle">{{ tm('confirm') }}</v-card-title>
+        <v-card-text id="confirmMessage">{{ prompt }}</v-card-text>
         <v-card-actions>
           <v-spacer />
-          <v-btn rounded="pill" @click="close(false)">{{ tm('cancel') }}</v-btn>
-          <v-btn rounded="pill" color="primary" variant="tonal" @click="close(true)">{{ tm('confirm') }}</v-btn>
+          <v-btn @click="close(false)">{{ tm('cancel') }}</v-btn>
+          <v-btn color="primary" variant="tonal" @click="close(true)">{{ tm('confirm') }}</v-btn>
         </v-card-actions>
       </v-card>
     </v-dialog>

@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import { RefreshCw } from '@lucide/vue';
 import { locale, tm } from '../i18n';
-import { assistantApi, channels, connectionLabel, type Connections, type Pairing } from './api';
+import { assistantApi, channels, connectionLabel, onVisibility, type Connections, type Pairing } from './api';
 import ChannelIcon from './ChannelIcon.vue';
 import SelectableLink from './SelectableLink.vue';
 
@@ -15,13 +15,14 @@ const google = computed(() => kind.value === 'gemini');
 const subscription = computed(() => google.value || kind.value === 'chatgpt');
 const accounts = ref<Connections>({});
 const current = computed(() => accounts.value[kind.value]);
+const review = computed(() => kind.value === 'wechat' && current.value?.reason === 'needs_review');
 const stage = computed(() => google.value ? current.value?.stage : undefined);
 const owned = computed(() => current.value?.owned === true);
 const elsewhere = computed(() => google.value && (stage.value === 'busy' ||
   (current.value?.owned === false && ['pending', 'connecting'].includes(current.value?.state))));
 const verified = computed(() => current.value?.state === 'online' && (!google.value || stage.value === 'ready'));
 const selectedId = computed(() => google.value ? current.value?.provider_id :
-  kind.value === 'chatgpt' ? 'aw_chatgpt' : kind.value === 'whatsapp' ? 'aw_whatsapp' : 'aw_wechat');
+  `aw_${kind.value}`);
 const available = computed(() => !!selectedId.value && props.providers.includes(selectedId.value));
 const accepted = ref(false);
 const selectedModel = ref('');
@@ -33,10 +34,9 @@ const checkingGoogle = computed(() => stage.value === 'checking' ||
 const useTools = ref(false);
 const validModel = computed(() => current.value?.models?.some(m => m.id === selectedModel.value));
 const value = ref('');
-const chatUrl = ref('');
 const authUrl = computed(() => {
-  const source = google.value ? (owned.value && stage.value === 'waiting' ? current.value?.url : '') : chatUrl.value;
-  if (!source) return '';
+  const source = current.value?.url;
+  if (!source || current.value?.state !== 'pending' || (google.value && (!owned.value || stage.value !== 'waiting'))) return '';
   try {
     const url = new URL(source);
     return url.protocol === 'https:' ? url.href : '';
@@ -44,8 +44,7 @@ const authUrl = computed(() => {
     return '';
   }
 });
-const canFinish = computed(() => subscription.value && !elsewhere.value &&
-  (google.value ? stage.value === 'waiting' && owned.value : !!authUrl.value));
+const canFinish = computed(() => subscription.value && !elsewhere.value && !!authUrl.value);
 const now = ref(Date.now());
 const seconds = computed(() => Math.max(0, Math.ceil(((current.value?.expires_at ?? 0) * 1000 - now.value) / 1000)));
 const expiredQr = computed(() => current.value?.state === 'qr' &&
@@ -72,17 +71,16 @@ function acceptState(data: Pairing) {
   accounts.value[kind.value] = data;
   if (data.stage !== 'risk' || data.risk_version !== old?.risk_version) accepted.value = false;
   if (!verified.value || !data.owned) editingModel.value = false;
-  if (!validModel.value || !pickingModel.value) {
-    selectedModel.value = '';
-    useTools.value = false;
+  if (!validModel.value || !pickingModel.value || changed) {
+    selectedModel.value = data.models?.some(m => m.id === data.model) ? data.model! : '';
+    useTools.value = !!data.tools;
   }
   if (!data.tools_available) useTools.value = false;
-  if (kind.value === 'chatgpt' && data.url) chatUrl.value = data.url;
-  if (kind.value === 'chatgpt' && data.state !== 'pending') chatUrl.value = '';
-  if (!canFinish.value || (google.value && old?.url !== data.url)) value.value = '';
+  if (!canFinish.value || old?.url !== data.url || old?.attempt !== data.attempt) value.value = '';
   if (verified.value) {
     deadline = 0;
     if (!wasReady || changed) emit('refresh');
+    timer = window.setTimeout(check, 30000);
     return;
   }
   const pending = google.value
@@ -92,7 +90,7 @@ function acceptState(data: Pairing) {
     deadline = 0;
     return;
   }
-  if (!deadline) deadline = Date.now() + (subscription.value ? 600000 : 180000);
+  if (!deadline) deadline = Date.now() + (kind.value === 'wechat' ? 900000 : subscription.value ? 600000 : 180000);
   if (Date.now() >= deadline) {
     timedOut.value = true;
     return;
@@ -101,7 +99,7 @@ function acceptState(data: Pairing) {
 }
 
 async function check(manual = false, failure = '') {
-  if (busy.value || checking.value) return;
+  if (busy.value || checking.value || document.hidden) return;
   const gen = ++generation;
   window.clearTimeout(timer);
   if (manual) {
@@ -111,26 +109,28 @@ async function check(manual = false, failure = '') {
   checking.value = true;
   error.value = '';
   try {
-    const result = await assistantApi.status();
+    const result = await assistantApi.status(kind.value);
     if (gen !== generation) return;
-    // Keep links, identity and QR payloads only for the selected account.
     for (const channel of channels) {
-      const item = result[channel];
-      if (channel !== kind.value) accounts.value[channel] = item ? {state: item.state, stage: item.stage} : undefined;
+      if (channel !== kind.value) accounts.value[channel] = result[channel];
     }
     const item = result[kind.value];
     if (!item) throw new Error('Missing connection');
     acceptState(item);
     if (failure && !verified.value && !elsewhere.value && !checkingGoogle.value) error.value = failure;
   } catch {
-    if (gen === generation) error.value = 'connectionFailed';
+    if (gen !== generation) return;
+    accounts.value = {};
+    value.value = '';
+    error.value = 'connectionFailed';
+    timer = window.setTimeout(check, 15000);
   } finally {
     if (gen === generation) checking.value = false;
   }
 }
 
 async function submit(action: Action) {
-  if (busy.value || elsewhere.value) return;
+  if (busy.value || elsewhere.value || review.value || document.hidden) return;
   if (action === 'finish' && (!canFinish.value || !value.value.trim())) return;
   if (action === 'select' && (!pickingModel.value || !validModel.value)) return;
   const risk = google.value && stage.value === 'risk';
@@ -144,15 +144,15 @@ async function submit(action: Action) {
   error.value = '';
   try {
     let result: Pairing;
-    if (action === 'finish') result = await assistantApi.complete(kind.value, value.value.trim());
+    if (action === 'finish') result = await assistantApi.complete(kind.value, value.value.trim(), current.value?.attempt);
     else if (action === 'select') result = await assistantApi.selectModel(selectedModel.value, useTools.value);
     else {
       const options = risk ? { accepted: true as const, risk_version: current.value!.risk_version! } :
         action === 'relogin' ? { relogin: true as const } : undefined;
       result = await assistantApi.start(kind.value, options);
     }
-    if (gen !== generation) return;
-    if (action === 'start' || action === 'relogin' || action === 'finish') value.value = '';
+    if (gen !== generation || document.hidden) return;
+    value.value = '';
     if (action === 'select') editingModel.value = false;
     acceptState(result);
     if (result.state === 'error' || result.state === 'unavailable') error.value = 'failedStart';
@@ -168,10 +168,20 @@ async function submit(action: Action) {
   }
 }
 
+onVisibility(visible => {
+  if (visible) return void check();
+  window.clearTimeout(timer);
+  value.value = '';
+  accounts.value = {};
+  if (!busy.value) {
+    generation++;
+    checking.value = false;
+  }
+});
 watch(kind, () => {
   generation++;
   editingModel.value = accepted.value = useTools.value = false;
-  selectedModel.value = chatUrl.value = value.value = '';
+  selectedModel.value = value.value = '';
   busy.value = undefined;
   checking.value = false;
   accounts.value = {};
@@ -210,17 +220,18 @@ onBeforeUnmount(() => {
       </div>
       <p v-if="selectedId">{{ tm(subscription ? 'modelId' : 'platform_id') }} · {{ selectedId }}</p>
       <p v-else-if="google">{{ tm('googleIntro') }}</p>
-      <v-alert v-if="error || timedOut" type="warning" role="alert" variant="tonal" class="my-3">
+      <v-alert v-if="!review && (error || timedOut)" type="warning" role="alert" variant="tonal" class="my-3">
         {{ tm(error || 'timedOut') }}
-        <v-btn variant="text" rounded="pill" :disabled="!!busy" @click="check(true)">{{ tm('refresh') }}</v-btn>
+        <v-btn variant="text" :disabled="!!busy" @click="check(true)">{{ tm('refresh') }}</v-btn>
       </v-alert>
       <div v-if="current" class="aw-steps">
         <h3 role="status" :class="{ 'aw-online': verified }">
           {{ tm(expiredQr ? 'qrExpired' : elsewhere ? 'googleStage.busy' : connectionLabel(kind, current)) }}
         </h3>
-        <template v-if="current.state === 'unavailable'">
+        <v-alert v-if="review" type="warning" role="alert" variant="tonal">{{ tm('wechatReview') }}</v-alert>
+        <template v-else-if="current.state === 'unavailable'">
           <p>{{ tm('needs.' + kind) }}</p>
-          <v-btn v-if="kind === 'whatsapp'" color="primary" variant="tonal" rounded="pill"
+          <v-btn v-if="kind === 'whatsapp'" color="primary" variant="tonal"
             :loading="busy === 'start'" :disabled="!!busy" @click="submit('start')">{{ tm('retryQr') }}</v-btn>
         </template>
         <template v-else-if="verified && !pickingModel">
@@ -233,19 +244,19 @@ onBeforeUnmount(() => {
               <span v-if="current.quota.reset_at"> · {{ tm('resetAt') }} {{ new Date(current.quota.reset_at).toLocaleString(locale) }}</span>
             </p>
             <v-btn v-if="available" :to="{ path: '/assistant', query: { view: 'rules', new: '1', provider: selectedId } }"
-              color="primary" variant="flat" rounded="pill">{{ tm('useProvider') }}</v-btn>
-            <v-btn :loading="loading" variant="tonal" color="primary" rounded="pill" @click="emit('refresh')">
+              color="primary" variant="flat">{{ tm('useProvider') }}</v-btn>
+            <v-btn :loading="loading" variant="tonal" color="primary" @click="emit('refresh')">
               {{ tm('reloadProviders') }}
             </v-btn>
-            <v-btn v-if="google && owned && current.models?.length" :disabled="!!busy" rounded="pill" variant="text"
+            <v-btn v-if="google && owned && current.models?.length" :disabled="!!busy" variant="text"
               color="primary" @click="editingModel = true">{{ tm('chooseAnother') }}</v-btn>
-            <v-btn v-if="google" :loading="busy === 'start'" :disabled="!!busy" rounded="pill"
+            <v-btn v-if="google" :loading="busy === 'start'" :disabled="!!busy"
               variant="text" color="primary" @click="submit('start')">{{ tm('changeGoogle') }}</v-btn>
           </template>
           <template v-else>
             <v-btn v-if="kind === 'whatsapp'" to="/assistant?view=connect&kind=gemini" color="primary"
-              variant="flat" rounded="pill">{{ tm('connectGoogle') }}</v-btn>
-            <v-btn to="/assistant?view=rules&new=1" color="primary" variant="tonal" rounded="pill">{{ tm('addRule') }}</v-btn>
+              variant="flat">{{ tm('connectGoogle') }}</v-btn>
+            <v-btn :to="{ path: '/assistant', query: { view: 'rules', new: '1', platform: selectedId } }" color="primary" variant="tonal">{{ tm('addRule') }}</v-btn>
           </template>
         </template>
         <template v-else-if="!subscription">
@@ -256,9 +267,9 @@ onBeforeUnmount(() => {
           </template>
           <p v-if="expiredQr">{{ tm('waitNewQr') }}</p>
           <v-progress-linear v-if="current.state === 'connecting' && !timedOut" indeterminate color="primary" />
-          <v-btn v-if="(!qr && current.state !== 'connecting') || error || timedOut" rounded="pill"
+          <v-btn v-if="(!qr && current.state !== 'connecting') || error || timedOut"
             color="primary" variant="flat" :loading="busy === 'start'" :disabled="!!busy" @click="submit('start')">
-            {{ tm(expiredQr || current.state === 'error' || timedOut ? 'retryQr' : 'startPair') }}
+            {{ tm(current.reason === 'logged_out' ? 'linkOriginal' : expiredQr || current.state === 'error' || timedOut ? 'retryQr' : 'startPair') }}
           </v-btn>
         </template>
         <template v-else-if="elsewhere">
@@ -267,24 +278,24 @@ onBeforeUnmount(() => {
         <template v-else-if="stage === 'risk'">
           <p>{{ tm('termsAbout') }}</p>
           <SelectableLink v-if="current.terms_url" :url="current.terms_url" :label="tm('terms')" :button="tm('copyTerms')" />
-          <v-checkbox v-model="accepted" :label="tm('ack')" color="primary" :disabled="!!busy" hide-details />
-          <v-btn variant="flat" rounded="pill" color="primary" :loading="busy === 'start'"
+          <v-checkbox v-model="accepted" :label="tm('ack')" :disabled="!!busy" />
+          <v-btn variant="flat" color="primary" :loading="busy === 'start'"
             :disabled="!accepted || !owned || !!busy" @click="submit('start')">{{ tm('acceptStart') }}</v-btn>
         </template>
         <template v-else-if="pickingModel">
           <p>{{ tm('pickModel') }}</p>
           <v-btn v-if="editingModel" variant="text" :disabled="!!busy" @click="editingModel = false; selectedModel = ''; useTools = false">{{ tm('cancel') }}</v-btn>
-          <v-radio-group v-model="selectedModel" class="aw-catalog" :disabled="!!busy" hide-details color="primary">
+          <v-radio-group v-model="selectedModel" class="aw-catalog" :disabled="!!busy">
             <v-radio v-for="model in current.models" :key="model.id" :value="model.id">
               <template #label><span>{{ model.label || model.id }}<span v-if="model.pro && !/pro/i.test(model.label || model.id)"> · Pro</span><small v-if="model.label && model.label !== model.id">{{ model.id }}</small></span></template>
             </v-radio>
           </v-radio-group>
           <p v-if="!current.models?.length">{{ tm('emptyModels') }}</p>
           <v-checkbox v-if="current.tools_available" v-model="useTools" :label="tm('googleTools')"
-            color="primary" :disabled="!!busy" hide-details />
-          <v-btn variant="flat" rounded="pill" color="primary" :disabled="!validModel || !!busy"
+            :disabled="!!busy" />
+          <v-btn variant="flat" color="primary" :disabled="!validModel || !!busy"
             :loading="busy === 'select'" @click="submit('select')">{{ tm('saveModel') }}</v-btn>
-          <v-btn variant="text" rounded="pill" color="primary" :disabled="!!busy"
+          <v-btn variant="text" color="primary" :disabled="!!busy"
             :loading="busy === 'start'" @click="submit('start')">{{ tm('reloadCatalog') }}</v-btn>
         </template>
         <template v-else-if="checkingGoogle">
@@ -294,25 +305,26 @@ onBeforeUnmount(() => {
         <template v-else-if="canFinish">
           <p>{{ tm('guide.' + kind) }}</p>
           <SelectableLink v-if="authUrl" :key="authUrl" :url="authUrl" :label="tm('authUrl')" :button="tm('copyLink')" />
-          <v-text-field v-model="value" maxlength="16384" :label="tm(google ? 'authCode' : 'callback')"
-            autocomplete="off" type="password" :disabled="!!busy" hide-details variant="outlined" class="aw-callback"
+          <v-text-field v-model="value" :maxlength="google ? 4096 : 16384" :label="tm(google ? 'authCode' : 'callback')"
+            autocomplete="off" type="password" :disabled="!!busy" class="aw-callback"
             @keydown.enter.prevent="submit('finish')" />
-          <v-btn rounded="pill" color="primary" variant="flat" :loading="busy === 'finish'"
+          <v-btn color="primary" variant="flat" :loading="busy === 'finish'"
             :disabled="!!busy || !value.trim()" @click="submit('finish')">{{ tm('finish') }}</v-btn>
-          <v-btn v-if="google" variant="text" rounded="pill" color="primary" :disabled="!!busy"
+          <v-btn v-if="google" variant="text" color="primary" :disabled="!!busy"
             :loading="checking" @click="check(true)">{{ tm('refresh') }}</v-btn>
-          <v-btn v-else variant="text" rounded="pill" color="primary" :disabled="!!busy"
+          <v-btn v-else variant="text" color="primary" :disabled="!!busy"
             :loading="busy === 'relogin'" @click="submit('relogin')">{{ tm('restart') }}</v-btn>
         </template>
         <template v-else>
           <p>{{ tm(stage === 'expired' ? 'expiredHint' : google ? 'googleLogin' : 'guide.chatgpt') }}</p>
-          <v-btn rounded="pill" color="primary" variant="flat" :loading="busy === 'start'"
+          <v-btn color="primary" variant="flat" :loading="busy === 'start'"
             :disabled="!!busy" @click="submit('start')">
             {{ tm(google ? 'startLogin' : 'continueChatGPT') }}
           </v-btn>
-          <v-btn v-if="google && (stage === 'expired' || stage === 'failed' || error)" :disabled="!!busy"
-            :loading="busy === 'relogin'" rounded="pill" variant="text" @click="submit('relogin')">{{ tm('relogin') }}</v-btn>
         </template>
+        <v-btn v-if="google && owned && ['ready', 'select', 'expired', 'failed'].includes(stage ?? '') && current.state !== 'unavailable'"
+          :disabled="!!busy" :loading="busy === 'relogin'" variant="text"
+          @click="submit('relogin')">{{ tm('relogin') }}</v-btn>
       </div>
       <v-progress-linear v-else-if="checking" indeterminate color="primary" class="my-4" />
     </section>

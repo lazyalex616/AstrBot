@@ -10,7 +10,7 @@
   "disabled": "Assistant off",
   "confirmOn": "Turn on the assistant and apply all enabled rules?",
   "confirmOff": "Pause assistant replies in all conversations? Your rules will be kept.",
-  "saveFailed": "Could not save. Check your entries and connection, then retry.",
+  "saveFailed": "Save not confirmed. Check the current settings before retrying.",
   "loadFailed": "Could not load settings. Refresh to retry.",
   "cancelConfirm": "Stop this task? Messages already sent will stay in the conversation.",
   "cancelFailed": "Could not stop this task. Refresh to check its status.",
@@ -57,7 +57,9 @@
     "unavailable": "Unavailable",
     "pending": "Pending",
     "loading": "Loading",
-    "unknown": "Unknown"
+    "unknown": "Unknown",
+    "logged_out": "Logged out",
+    "needs_review": "WeChat sign-in needs review"
   },
   "configure": "Capabilities",
   "feature": {
@@ -85,7 +87,8 @@
     "cancelled": "Stopped",
     "completed": "Completed",
     "failed": "Failed",
-    "uncertain": "Delivery unknown"
+    "uncertain": "Delivery unknown",
+    "skipped": "No reply needed"
   },
   "cancelJob": "Stop",
   "priority": "A specific conversation overrides the * rule on the same platform, even when disabled.",
@@ -130,9 +133,9 @@
   "noneAvailable": "No options available",
   "capabilities": "Empty selections disable skills and tools. Image generation requires a compatible model.",
   "drawing": "Allow image generation",
-  "memory": "Remember conversation history",
+  "memory": "Persist conversation history",
   "quote": "Quote the original message",
-  "context": "Context size (0–100)",
+  "context": "Context size (0–100, use 0 to disable)",
   "timeout": "Timeout in seconds (10–900)",
   "clear": "Clear memory",
   "delete": "Delete rule",
@@ -140,10 +143,7 @@
   "failedStart": "Connection unavailable. Check the service and retry.",
   "failedLogin": "Sign-in incomplete. Check the callback URL or code. Restart if it expired.",
   "modelId": "Provider ID",
-  "useModel": "Choose this model in a conversation rule and save.",
   "usePlatform": "Select this platform in a rule to choose where to reply.",
-  "subscription": "Sign in with a subscription",
-  "pair": "Pair with your phone",
   "guide": {
     "wechat": "Request a QR code. Open Scan in WeChat, scan the code and confirm on your phone.",
     "whatsapp": "Display the QR code on another screen. On your phone, open WhatsApp → Linked devices → Link a device, scan and confirm the account.",
@@ -196,7 +196,8 @@
     "keyword": "A keyword triggers a reply.",
     "aware": "The model would check whether the question was directed at the assistant.",
     "chat": "The model would decide whether to join the discussion.",
-    "no_trigger": "No trigger matched."
+    "no_trigger": "No trigger matched.",
+    "stop": "The stop command cancels the current task."
   },
   "accountHelp": "Manage existing accounts in AstrBot → Platforms. Use this page for personal accounts and subscriptions.",
   "authUrl": "Copy this URL and open it in a new tab",
@@ -245,7 +246,7 @@
   "reloadCatalog": "Refresh models",
   "waitingGoogle": "Keep this page open. The next step will appear automatically.",
   "googleLogin": "Check the existing authorization first. If needed, sign in with your personal Google account.",
-  "relogin": "Sign in to Google again",
+  "relogin": "Sign in again or change Google account",
   "failedModel": "Model setup incomplete. Refresh to check the current state before selecting an available model.",
   "quota": {
     "available": "Quota remaining",
@@ -283,5 +284,14 @@
   "loginRequired": "Ready to sign in",
   "chooseAnother": "Change Gemini model",
   "chosenModel": "Selected model",
-  "expiredHint": "Authorization expired. Sign in again."
+  "expiredHint": "Authorization expired. Sign in again.",
+  "linkOriginal": "Link the original account again",
+  "resumeDraft": "You have unsaved changes. Return to your draft.",
+  "accountChanged": "Could not verify this WhatsApp account. Refresh your recent chats and select it again.",
+  "confirmMove": "Moving this rule may enable wildcard replies in {chat} on {platform}. Move it?",
+  "tooManyTags": "Use up to {names} non-empty entries per list, each up to {name} characters.",
+  "tooManyRules": "Limit of {rules} rules reached. Edit an existing rule.",
+  "missingCapability": "A selected persona, skill or tool is unavailable. Update the selection or disable the rule.",
+  "memoryHelp": "With persistence off, temporary context from the past hour can still be used. Set context to 0 to stop recording. Clear existing history separately.",
+  "wechatReview": "Open the WeChat Native panel under AstrBot Extensions and review the sign-in status of aw_wechat. Follow the plugin instructions, then return here and refresh."
 }

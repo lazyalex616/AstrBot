@@ -10,7 +10,7 @@ declare global {
     AstrBotPluginView?: {
       ready(): Promise<Context>;
       onContext(handler: (context: Context) => void): () => void;
-      apiGet<T>(endpoint: string): Promise<T>;
+      apiGet<T>(endpoint: string, params?: Record<string, string>): Promise<T>;
       apiPost<T>(endpoint: string, body: unknown): Promise<T>;
     };
   }

@@ -3,150 +3,181 @@
 from __future__ import annotations
 
 import asyncio
-import base64
-import json
+import hashlib
 import os
 import re
 import shutil
 import time
-import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Literal
-from urllib.parse import quote
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from astrbot.api.star import StarTools
-from astrbot.api.web import error_response, json_response, request
+from astrbot.api.web import json_response, request
 from astrbot.core import logger
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
-from astrbot.core.workspace import API_KEY_USERNAME_PREFIX
 from astrbot.dashboard.responses import ApiError, ok
-from astrbot.dashboard.services.config_service import BotConfigService
+from astrbot.dashboard.services.config_service import (
+    BotConfigService as BotConfigService,
+)
 
-from .subscription import plan
+from .astrweave.web import NO_STORE, protected
+from .subscription import PROVIDER, ChatGPTPlan, plan, save_private
 
-mutex = asyncio.Lock()
+locks = {kind: asyncio.Lock() for kind in ("wechat", "whatsapp", "gemini", "chatgpt")}
 WX_URL = "http://127.0.0.1:6174/v1/"
 ACCOUNT = "astrweave"
 PRE = "/accounts/" + ACCOUNT
 TYPES = {"wechat": "wechat_native", "whatsapp": "astrweave_whatsapp"}
+WX_RETRY = {"succeeded", "failed", "rejected", "expired", "cancelled", "needs_login"}
 
 
-class Start(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+class ConnectorModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_min_length=1)
+
+
+class Selection(ConnectorModel):
+    provider_id: str
+    catalog_id: str
+    model: str
+    effort: str
+    tools: bool
+
+
+class Start(ConnectorModel):
     kind: Literal["wechat", "whatsapp", "chatgpt", "gemini"]
     risk_version: int | None = None
     accepted: bool = False
     relogin: bool = False
 
 
-class Finish(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+class Finish(ConnectorModel):
     kind: Literal["chatgpt", "gemini"]
     value: SecretStr | None = Field(default=None, min_length=1, max_length=16384)
     model: str | None = Field(default=None, min_length=1, max_length=1024)
     tools: bool = False
+    attempt: str | None = Field(default=None, max_length=64)
 
 
-def _png(raw):
-    return "data:image/png;base64," + base64.b64encode(raw).decode()
+def _instance(core, kind):
+    for inst in core.platform_manager.get_insts():
+        if inst.meta().id == "aw_" + kind:
+            if inst.meta().name != TYPES[kind]:
+                raise ApiError("Bot instance type mismatch", 409)
+            return inst
+
+
+def _failed(instance):
+    return getattr(getattr(instance, "status", None), "value", "") in {
+        "error",
+        "stopped",
+    }
 
 
 def _wa(core):
-    for inst in core.platform_manager.get_insts():
-        if inst.meta().id == "aw_whatsapp" and inst.meta().name == TYPES["whatsapp"]:
-            info = inst.pairing_state()
-            if info.get("state") == "logged_out":
-                info = {"state": "offline"}
-            return info
-    return {
-        "state": "disabled" if shutil.which("astrweave-whatsapp") else "unavailable"
-    }
+    if getattr(core, "astrbot_config", None) and not _configured(core, "whatsapp"):
+        return {"state": "disabled"}
+    inst = _instance(core, "whatsapp")
+    if not inst:
+        return {
+            "state": "disabled" if shutil.which("astrweave-whatsapp") else "unavailable"
+        }
+    if _failed(inst):
+        return {"state": "error"}
+    info = inst.pairing_state()
+    if info.get("state") == "logged_out":
+        return {"state": "offline", "reason": "logged_out"}
+    return info
 
 
 def _token_path():
     return Path(get_astrbot_data_path()) / "astrweave" / "private" / "wechat-token"
 
 
-async def _wechat(state, start=False):
+def _configured(core, kind):
+    existing = next(
+        (b for b in core.astrbot_config["platform"] if b.get("id") == "aw_" + kind),
+        None,
+    )
+    if existing and (
+        existing.get("type") != TYPES[kind]
+        or existing.get("astrweave_managed") is not True
+    ):
+        raise ApiError("Bot ID already in use", 409)
+    if (
+        existing
+        and kind == "wechat"
+        and (
+            existing.get("account_id") != ACCOUNT
+            or existing.get("server_url", "").rstrip("/") != WX_URL.rstrip("/")
+            or existing.get("token_file") != str(_token_path())
+        )
+    ):
+        raise ApiError("WeChat account configuration changed", 409)
+    return existing
+
+
+async def _wechat(state, start=False, *, detail=True):
+    core = state.core_lifecycle
+    bot = _configured(core, "wechat")
+    if not start and (not bot or not bot.get("enable")):
+        return {"state": "disabled"}
+    star = core.star_context.get_registered_star("astrbot_plugin_wechat_native")
+    sessions = getattr(getattr(star, "star_cls", None), "login_sessions", None)
     path = _token_path()
-    if not path.is_file():
+    if (
+        not sessions
+        or not star.activated
+        or not path.is_file()
+        or os.getenv("ASTRWEAVE_WECHAT", "1") != "1"
+    ):
         return {"state": "unavailable"}
-    token = path.read_text().strip()
+
+    # Bootstrap the fixed loopback account. The native plugin owns login and QR lifecycle.
     async with httpx.AsyncClient(
         base_url=WX_URL,
-        headers={"Authorization": "Bearer " + token},
-        timeout=8,
+        headers={"Authorization": "Bearer " + path.read_text().strip()},
+        timeout=5,
         trust_env=False,
-        follow_redirects=False,
     ) as http:
         account = await http.get(PRE)
-        if account.status_code == 404:
-            if not start:
-                return {"state": "disabled"}
-            account = await http.post("accounts", json={"id": ACCOUNT})
+        if account.status_code == 404 and start:
+            (await http.post("accounts", json={"id": ACCOUNT})).raise_for_status()
+            account = await http.get(PRE)
         account.raise_for_status()
         info = account.json()
-        if info.get("id") != ACCOUNT:
-            raise ValueError("Account mismatch")
-        if info.get("authenticated") and info.get("connection") == "online":
-            state.wx_op = None
-            return {"state": "online"}
-        op = getattr(state, "wx_op", None)
-        if not op:
-            if not start:
-                return {"state": "offline"}
-            response = await http.post(
-                PRE + "/auth/login",
-                headers={"Idempotency-Key": uuid.uuid4().hex},
-                json={
-                    "strategy": "auto",
-                    "allowQr": True,
-                    "forceQr": False,
-                    "timeoutSeconds": 900,
-                    "qrRefresh": {"mode": "auto", "maxRefreshes": 3},
-                },
-            )
-        else:
-            response = await http.get(PRE + "/operations/" + quote(op, safe=""))
-        if response.status_code == 404:
-            state.wx_op = None
-            return {"state": "offline"}
-        response.raise_for_status()
-        task = response.json()
-        if (
-            task.get("accountId") != ACCOUNT
-            or task.get("kind") != "login"
-            or (op and op != task["id"])
-        ):
-            raise ValueError("Operation mismatch")
-        state.wx_op = task["id"]
-        if task["state"] in {
-            "failed",
-            "rejected",
-            "expired",
-            "cancelled",
-            "needs_review",
-            "needs_login",
-        }:
-            state.wx_op = None
-            return {"state": "error"}
-        result = task.get("result") or {}
-        if result.get("qrAvailable"):
-            qr = await http.get(
-                PRE + "/operations/" + quote(task["id"], safe="") + "/qr",
-                params={"generation": int(result["qrGeneration"])},
-            )
-            qr.raise_for_status()
-            if (
-                qr.content.startswith(b"\x89PNG\r\n\x1a\n")
-                and len(qr.content) < 1048576
-            ):
-                return {"state": "qr", "qr": _png(qr.content)}
-        return {"state": "connecting"}
+        if info.get("id") != ACCOUNT or type(info.get("authenticated")) is not bool:
+            raise ValueError("Invalid WeChat account")
+
+    if start:
+        await _bot(state, "wechat")
+        bot = _configured(core, "wechat")
+    inst = _instance(core, "wechat")
+    if not bot or not inst or _failed(inst):
+        return {"state": "error"}
+    if info["authenticated"]:
+        return {"state": "online" if info.get("connection") == "online" else "offline"}
+
+    # Never persist the bundled admin credential in the platform configuration.
+    local = {**bot, "admin_token_file": str(path)}
+    op = await sessions.status(local)
+    if start and op["state"] in WX_RETRY | {"idle", "pending"}:
+        op = await sessions.start(local, retry=op["state"] in WX_RETRY)
+    if op["state"] == "awaiting_scan" and op.get("qr_available"):
+        if not detail:
+            return {"state": "qr"}
+        qr = await sessions.qr(local, op["qr_generation"])
+        return {"state": "qr", "qr": qr["image"]}
+    if op["state"] in {"idle", "succeeded"}:
+        return {"state": "offline"}
+    if op["state"] == "needs_review":
+        return {"state": "error", "reason": "needs_review"}
+    if op["state"] in WX_RETRY:
+        return {"state": "error"}
+    return {"state": "connecting"}
 
 
 def _agy(core):
@@ -154,41 +185,65 @@ def _agy(core):
     return getattr(getattr(star, "star_cls", None), "setup_service", None)
 
 
+def _chat_config(manager):
+    config = next(
+        (v for v in manager.providers_config if v.get("id") == "aw_chatgpt"), None
+    )
+    if config and manager.get_merged_provider_config(config).get("type") != PROVIDER:
+        raise ApiError("Provider ID already in use", 409)
+    return config
+
+
 async def _register(core, kind, model):
-    manager = core.provider_manager
-    name = "aw_" + kind
     if kind != "chatgpt":
         raise ApiError("Use the native ACP setup service for Gemini.", 409)
-    provider = "astrweave_chatgpt"
-    existing = next((v for v in manager.providers_config if v.get("id") == name), None)
-    if existing and existing["type"] != provider:
-        raise ApiError("Provider ID already in use", 409)
-    config = {
-        "id": name,
-        "type": provider,
-        "provider": provider,
-        "model": model,
-        "enable": True,
-        "provider_type": "chat_completion",
-        "key": [""],
-        "modalities": ["text", "image"],
-    }
+    manager = core.provider_manager
+    name = "aw_chatgpt"
+    existing = _chat_config(manager)
     if not existing:
-        await manager.create_provider(config)
-    elif not existing.get("enable"):
-        await manager.update_provider(name, {**existing, "enable": True})
-    if not await manager.get_provider_by_id(name):
+        await manager.create_provider(
+            {
+                "id": name,
+                "type": PROVIDER,
+                "provider": PROVIDER,
+                "model": model,
+                "enable": True,
+                "provider_type": "chat_completion",
+                "key": [""],
+                "modalities": ["text", "image", "tool_use"],
+            }
+        )
+    else:
+        inst = await manager.get_provider_by_id(name)
+        if (
+            not existing.get("enable")
+            or existing.get("model") != model
+            or not inst
+            or inst.get_model() != model
+        ):
+            await manager.update_provider(
+                name, {**existing, "enable": True, "model": model}
+            )
+    inst = await manager.get_provider_by_id(name)
+    if not isinstance(inst, ChatGPTPlan) or inst.get_model() != model:
         raise ApiError("Provider not loaded. Check the plugin status.", 503)
 
 
 async def _bot(state, kind):
     core = state.core_lifecycle
     name = "aw_" + kind
-    existing = next(
-        (b for b in core.astrbot_config["platform"] if b["id"] == name), None
-    )
-    if existing and existing["type"] != TYPES[kind]:
-        raise ApiError("Bot ID already in use", 409)
+    existing = _configured(core, kind)
+    instance = _instance(core, kind)
+    if existing and existing.get("enable"):
+        if not instance or _failed(instance):
+            await core.platform_manager.reload(existing)
+        elif kind == "whatsapp":
+            await instance.recover(core.platform_manager)
+        return
+    # Reuse the active dashboard service, including the EventBus deletion guard.
+    bots = (
+        getattr(state, "services", None) or request._request.app.state.services
+    ).bots
     if not existing:
         config = {
             "id": name,
@@ -209,43 +264,9 @@ async def _bot(state, kind):
                 enable_attachments=True,
                 enable_location=True,
             )
-        await state.services.bots.create_bot(config)
-    elif not existing.get("enable"):
-        await state.services.bots.set_bot_enabled(name, True)
-    elif not any(i.meta().id == name for i in core.platform_manager.get_insts()):
-        await core.platform_manager.reload(existing)
-    elif kind == "whatsapp":
-        instance = next(
-            i for i in core.platform_manager.get_insts() if i.meta().id == name
-        )
-        if getattr(instance.meta(), "name", TYPES[kind]) != TYPES[kind]:
-            raise ApiError("Bot instance type mismatch", 409)
-        current = instance.pairing_state()
-        if current.get("state") == "connecting" and not instance.process:
-            return
-        if not instance.process or instance.process.returncode is not None:
-            await core.platform_manager.reload(existing)
-        elif current.get("state") in {"offline", "error", "logged_out", "unavailable"}:
-            try:
-                reconnect = getattr(instance, "reconnect", None)
-                operation = (
-                    reconnect()
-                    if callable(reconnect)
-                    else instance.request("reconnect")
-                )
-                await asyncio.wait_for(operation, timeout=12)
-            except (OSError, RuntimeError, TimeoutError):
-                # A late acknowledgement can race with a fresh QR or a login.
-                if instance not in core.platform_manager.get_insts():
-                    return
-                after = instance.pairing_state()
-                if after.get("state") in {
-                    "offline",
-                    "error",
-                    "logged_out",
-                    "unavailable",
-                }:
-                    await core.platform_manager.reload(existing)
+        await bots.create_bot(config)
+    else:
+        await bots.set_bot_enabled(name, True)
 
 
 def _catalog(report):
@@ -299,8 +320,11 @@ def _quota(data, model, names):
         "state": "exhausted" if fraction == 0 else "available",
         "remaining_percent": round(fraction * 100, 2),
     }
-    if window.get("reset_time"):
-        quota["reset_at"] = window["reset_time"]
+    resets = [
+        b.get("reset_time") for b in matched if b["remaining_fraction"] == fraction
+    ]
+    if all(resets):
+        quota["reset_at"] = max(resets)
     return quota
 
 
@@ -368,7 +392,13 @@ def _google_status(svc, state, owner):
             if login["expires_in"] <= 0:
                 return dict(result, state="offline", stage="expired")
             if login["url"].startswith("https://accounts.google.com/"):
-                return dict(result, state="pending", stage="waiting", url=login["url"])
+                return dict(
+                    result,
+                    state="pending",
+                    stage="waiting",
+                    url=login["url"],
+                    attempt=hashlib.sha256(login["ticket"].encode()).hexdigest(),
+                )
         return dict(result, state="pending", stage="login")
     operation = getattr(state, "google_task", None)
     if snapshot["busy"] or (operation and not operation.done()):
@@ -382,10 +412,7 @@ def _google_status(svc, state, owner):
         code = report.get("error_code") or login.get("error_code")
         if code in {"COMMAND_NOT_FOUND", "NOT_INSTALLED", "UNSUPPORTED"}:
             return dict(result, state="unavailable", stage="failed")
-        if (
-            code in {"AUTH", "LOGIN_EXPIRED", "TIMEOUT"}
-            or login["state"] == "cancelled"
-        ):
+        if code in {"AUTH", "LOGIN_EXPIRED"} or login["state"] == "cancelled":
             return dict(result, state="offline", stage="expired")
         if code or login["state"] == "failed":
             return dict(result, state="error", stage="failed")
@@ -426,9 +453,7 @@ def _remember_selection(state, selection):
     """Persist only the chosen model and provider reference across restarts."""
     path = getattr(state, "google_path", None)
     if path:
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(selection), encoding="utf-8")
-        temporary.replace(path)
+        save_private(path, selection)
     state.google_selection = selection
 
 
@@ -477,7 +502,10 @@ async def _after_google_job(svc, state, owner, job, *, chosen=None, tools=False)
             report, getattr(state, "google_selection", None), snapshot["providers"]
         ):
             verified_report = svc.report
-            await svc.quota.refresh(force=True)
+            try:
+                await svc.quota.refresh(force=False)
+            except Exception as exc:
+                logger.warning("Quota check failed (%s)", type(exc).__name__)
             if not svc.closed and svc.report is verified_report and svc.job is job:
                 state.google_verified_report = verified_report
                 state.google_verified_at = time.monotonic()
@@ -502,11 +530,7 @@ def _start_google(payload, svc, state, owner):
         return current
     state.google_error = None
     state.google_owner = owner
-    if (
-        payload.relogin
-        or current["stage"] == "expired"
-        or snapshot["login"]["state"] in {"failed", "cancelled"}
-    ):
+    if payload.relogin or current["stage"] == "expired":
         _begin_login(svc, owner)
     else:
         model = (
@@ -532,6 +556,10 @@ async def _complete_google(payload, svc, state, owner):
     if payload.value is not None:
         if payload.model or payload.tools or view["stage"] != "waiting":
             raise ApiError("No pending authorization for this session", 409)
+        if payload.attempt is not None and payload.attempt != view.get("attempt"):
+            raise ApiError("This login attempt expired. Refresh first.", 409)
+        if len(payload.value.get_secret_value().strip()) > 4096:
+            raise ApiError("Invalid Google code length", 400)
         login = svc.login.snapshot(owner)
         await svc.login.submit(
             owner, login["ticket"], payload.value.get_secret_value().strip()
@@ -564,41 +592,62 @@ async def _complete_google(payload, svc, state, owner):
     return _google_status(svc, state, owner)
 
 
-async def status(state, user, *, google_owner=None):
+async def status(state, user, *, google_owner=None, kind=None):
     core = state.core_lifecycle
     out = {}
+    try:
+        detail = kind in (None, "wechat")
+        out["wechat"] = await asyncio.wait_for(
+            _wechat(state, detail=detail), timeout=6 if detail else 1
+        )
+    except Exception:
+        out["wechat"] = {"state": "error"}
     try:
         out["whatsapp"] = _wa(core)
     except Exception:
         out["whatsapp"] = {"state": "error"}
     try:
-        out["wechat"] = await _wechat(state)
-    except (OSError, ValueError, httpx.HTTPError, KeyError):
-        out["wechat"] = {"state": "offline"}
-    try:
+        pending = plan.pending_for(user)
         inst = await core.provider_manager.get_provider_by_id("aw_chatgpt")
         out["chatgpt"] = {"state": "disabled"}
-        if inst:
+        if pending:
+            out["chatgpt"] = pending
+        elif isinstance(inst, ChatGPTPlan):
             saved = plan.saved()
-            valid = bool(
+            valid = (
                 saved.get("refresh_token")
                 and saved.get("access_token")
-                and saved.get("expires", 0) > time.time()
+                and not plan.needs_login
             )
-            out["chatgpt"] = {"state": "online" if valid else "offline"}
-        if (
-            plan.pending
-            and plan.pending[0] == user
-            and plan.pending[1] > time.monotonic()
-        ):
-            out["chatgpt"] = {"state": "pending"}
-    except (OSError, TypeError, ValueError, KeyError):
+            out["chatgpt"] = {
+                "state": "online" if valid else "offline",
+                "model": inst.get_model(),
+            }
+        elif inst:
+            out["chatgpt"] = {"state": "error"}
+    except Exception:
         out["chatgpt"] = {"state": "error"}
     try:
-        out["gemini"] = _google_status(_agy(core), state, google_owner or user)
+        svc = _agy(core)
+        view = _google_status(svc, state, google_owner or user)
+        if (
+            kind == "gemini"
+            and view.get("quota", {}).get("state") == "stale"
+            and svc.quota.snapshot().get("auto_refresh_supported")
+        ):
+            try:
+                await asyncio.wait_for(svc.quota.refresh(force=False), timeout=3)
+                view = _google_status(svc, state, google_owner or user)
+            except Exception:
+                pass  # Quota is optional. Keep the stale indicator, never fail sign-in.
+        out["gemini"] = view
     except Exception as exc:
         logger.warning("Google setup unavailable (%s)", type(exc).__name__)
         out["gemini"] = {"state": "unavailable", "stage": "failed", "owned": False}
+    if kind is not None:
+        for channel, item in out.items():
+            if channel != kind:
+                out[channel] = {k: item[k] for k in ("state", "stage") if k in item}
     return ok(out)
 
 
@@ -606,22 +655,21 @@ async def start(payload, state, user, *, google_owner=None):
     core = state.core_lifecycle
     kind = payload.kind
     try:
-        async with mutex:
+        async with locks[payload.kind]:
             if kind == "chatgpt":
-                return ok(plan.start(user))
+                _chat_config(core.provider_manager)
+                pending = plan.pending_for(user)
+                if plan.pending and not pending:
+                    raise ApiError("Sign-in in progress in another session", 409)
+                return ok(
+                    pending if pending and not payload.relogin else plan.start(user)
+                )
             if kind == "gemini":
                 return ok(
                     _start_google(payload, _agy(core), state, google_owner or user)
                 )
             if kind == "wechat":
-                if not core.star_context.get_registered_star(
-                    "astrbot_plugin_wechat_native"
-                ):
-                    raise ApiError("WeChat Native plugin unavailable", 503)
-                info = await _wechat(state, True)
-                if info["state"] not in {"error", "unavailable"}:
-                    await _bot(state, kind)
-                return ok(info)
+                return ok(await _wechat(state, True))
             if not shutil.which("astrweave-whatsapp"):
                 raise ApiError("WhatsApp binary missing", 503)
             await _bot(state, kind)
@@ -636,7 +684,7 @@ async def start(payload, state, user, *, google_owner=None):
 async def complete(payload, state, user, *, google_owner=None):
     core = state.core_lifecycle
     try:
-        async with mutex:
+        async with locks[payload.kind]:
             if payload.kind == "gemini":
                 return ok(
                     await _complete_google(
@@ -645,13 +693,19 @@ async def complete(payload, state, user, *, google_owner=None):
                 )
             if not payload.value or payload.tools or payload.model:
                 raise ApiError("A ChatGPT callback is required", 400)
-            await plan.complete(user, payload.value.get_secret_value().strip())
-            models = await plan.models()
-            if not models:
-                raise ApiError("The plan has no eligible models", 403)
-            model = models[0]
-            await _register(core, payload.kind, model)
-            return ok({"state": "online", "model": model})
+
+            async def prepare(models):
+                if not models:
+                    raise ApiError("The plan has no eligible models", 403)
+                previous = (_chat_config(core.provider_manager) or {}).get("model")
+                chosen = previous if previous in models else models[0]
+                await _register(core, payload.kind, chosen)
+                return chosen
+
+            chosen = await plan.complete(
+                user, payload.value.get_secret_value().strip(), prepare=prepare
+            )
+            return ok({"state": "online", "model": chosen})
     except ApiError:
         raise
     except Exception as exc:  # noqa: BLE001 - third-party runtime diagnostics may contain grants
@@ -669,83 +723,48 @@ def register_connections(context):
         provider_manager=context.provider_manager,
         astrbot_config=context.platform_manager.astrbot_config,
     )
-    state = SimpleNamespace(
-        core_lifecycle=core, services=SimpleNamespace(bots=BotConfigService(core))
-    )
+    state = SimpleNamespace(core_lifecycle=core)
     state.google_path = (
         StarTools.get_data_dir("astrbot_plugin_astrweave") / "google-selection.json"
     )
     try:
-        saved = json.loads(state.google_path.read_text(encoding="utf-8"))
-        if (
-            isinstance(saved, dict)
-            and set(saved) == {"provider_id", "catalog_id", "model", "effort", "tools"}
-            and all(
-                isinstance(saved[k], str) and saved[k]
-                for k in ("provider_id", "catalog_id", "model", "effort")
-            )
-            and type(saved["tools"]) is bool
-        ):
-            state.google_selection = saved
+        state.google_selection = Selection.model_validate_json(
+            state.google_path.read_bytes()
+        ).model_dump()
     except (OSError, ValueError):
         pass
-    headers = {"Cache-Control": "no-store, private"}
 
     def handle(action, schema):
-        async def route():
+        async def route(body=None):
             user = request.username
-            owner = context.get_config().get("dashboard", {}).get("username")
-            if (
-                os.getenv("DEMO_MODE", "").strip().lower() in {"true", "1", "t"}
-                or not user
-                or user != owner
-                or user.startswith(API_KEY_USERNAME_PREFIX)
-                or request.plugin_name != "astrbot_plugin_astrweave"
-                or request.headers.get("sec-fetch-site") == "cross-site"
-            ):
-                return error_response(
-                    "Dashboard sign-in required", status_code=403, headers=headers
-                )
-            try:
-                if schema:
-                    if (request.content_type or "").split(";")[
-                        0
-                    ].lower() != "application/json":
-                        return error_response(
-                            "JSON body required", status_code=415, headers=headers
-                        )
-                    payload = schema.model_validate(await request.json())
-                    if payload.kind == "gemini":
-                        svc = _agy(core)
-                        session = svc._login_owner(request) if svc else None
-                        result = await action(
-                            payload, state, user, google_owner=session
-                        )
-                    else:
-                        result = await action(payload, state, user)
-                else:
+            session_id = request.headers.get("authorization") or getattr(
+                request, "cookies", {}
+            ).get("astrbot_dashboard_jwt")
+            if session_id:
+                user = (user, hashlib.sha256(session_id.encode()).digest())
+            payload = schema.model_validate(body) if schema else None
+            session = None
+            if not payload or payload.kind == "gemini":
+                try:
                     svc = _agy(core)
                     session = svc._login_owner(request) if svc else None
-                    result = await action(state, user, google_owner=session)
-                return json_response(result, headers=headers)
-            except ApiError as error:
-                return error_response(
-                    error.message, status_code=error.status_code, headers=headers
+                except Exception:
+                    if payload:
+                        raise
+            if payload:
+                result = await action(payload, state, user, google_owner=session)
+            else:
+                result = await action(
+                    state,
+                    user,
+                    google_owner=session,
+                    kind=getattr(request, "query", {}).get("kind"),
                 )
-            except ValueError:
-                return error_response(
-                    "Invalid request or connector state",
-                    status_code=400,
-                    headers=headers,
-                )
+            return json_response(result, headers=NO_STORE)
 
-            except Exception as exc:
-                logger.warning("Connector unavailable (%s)", type(exc).__name__)
-                return error_response(
-                    "Connector unavailable", status_code=503, headers=headers
-                )
-
-        return route
+        return protected(
+            context, route, "POST" if schema else "GET", request, owner_only=True
+        )
 
     for name, action, schema in (
         ("status", status, None),
@@ -758,3 +777,4 @@ def register_connections(context):
             ["POST" if schema else "GET"],
             "Manage personal connectors",
         )
+    return state

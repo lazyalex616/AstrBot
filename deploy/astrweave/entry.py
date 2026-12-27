@@ -9,6 +9,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -32,48 +33,52 @@ def prepare():
         stamp = PRIVATE / (source.name + ".json")
         if dest.is_symlink() or (dest.exists() and not stamp.is_file()):
             raise RuntimeError(
-                f"Existing plugin at {dest}. Use a fresh volume or resolve the collision."
+                f"Unmanaged plugin directory at {dest}. Resolve the collision."
             )
+        previous = (
+            json.loads(stamp.read_text(encoding="utf-8")) if stamp.exists() else {}
+        )
         inventory = {
             str(file.relative_to(source)): hashlib.sha256(file.read_bytes()).hexdigest()
             for file in source.rglob("*")
             if file.is_file() and "__pycache__" not in file.parts
         }
-        if dest.exists():
-            previous = json.loads(stamp.read_text(encoding="utf-8"))
-            if inventory == previous:
-                continue
-            for name, digest in previous.items():
-                target = dest / name
-                if (
-                    not target.resolve().is_relative_to(dest.resolve())
-                    or not target.is_file()
-                    or hashlib.sha256(target.read_bytes()).hexdigest() != digest
-                ):
+        # Validate before writing. An interrupted update may contain either revision.
+        changes = []
+        for name in previous.keys() | inventory.keys():
+            target = dest / name
+            if (
+                target.is_symlink()
+                or target.resolve() != target
+                or not target.is_relative_to(dest)
+            ):
+                raise RuntimeError(f"Unsafe plugin path at {target}")
+            if target.exists():
+                digest = hashlib.sha256(target.read_bytes()).hexdigest()
+                if digest == inventory.get(name) and name in previous:
+                    continue
+                if digest != previous.get(name):
                     raise RuntimeError(
                         f"Changed plugin file at {target}. Resolve before upgrading."
                     )
-            for name in inventory:
-                target = dest / name
-                if (
-                    not target.resolve().is_relative_to(dest.resolve())
-                    or target.is_symlink()
-                    or (name not in previous and target.exists())
-                ):
-                    raise RuntimeError(
-                        f"Unsafe plugin path or file conflict at {target}."
-                    )
-            if previous.keys() - inventory.keys():
-                raise RuntimeError(
-                    f"Plugin files retired in {dest}. Migrate using a fresh volume."
-                )
-        shutil.copytree(
-            source,
-            dest,
-            dirs_exist_ok=True,
-            ignore=shutil.ignore_patterns("__pycache__"),
-        )
-        stamp.write_text(json.dumps(inventory, sort_keys=True), encoding="utf-8")
+            changes.append((name, target))
+        if not changes and inventory == previous:
+            continue
+        with tempfile.TemporaryDirectory(dir=PRIVATE) as scratch:
+            stage = Path(scratch) / "install"
+            # Claim only the verified package paths. Replaying either manifest is safe.
+            if inventory.keys() - previous.keys():
+                stage.write_text(json.dumps(inventory | previous), encoding="utf-8")
+                stage.replace(stamp)
+            for name, target in changes:
+                if name in inventory:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(source / name, stage)
+                    stage.replace(target)
+                else:
+                    target.unlink(missing_ok=True)
+            stage.write_text(json.dumps(inventory), encoding="utf-8")
+            stage.replace(stamp)
     if not TOKEN.exists():
         with TOKEN.open("x", encoding="ascii") as handle:
             handle.write(secrets.token_hex(32))
@@ -90,7 +95,6 @@ def check():
     """Check actual runtime imports, assets and a disconnected Rust process."""
     import importlib
     import importlib.util
-    import tempfile
 
     sys.path.insert(0, str(ROOT))
     for name in ("whatsapp_rust", "wechat_native", "antigravity_acp", "astrweave"):
@@ -185,9 +189,10 @@ def main():
         for child in reversed(children):
             if child.poll() is None:
                 child.terminate()
+        deadline = time.monotonic() + 35
         for child in reversed(children):
             try:
-                child.wait(timeout=25)
+                child.wait(timeout=max(0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 child.kill()
                 child.wait()

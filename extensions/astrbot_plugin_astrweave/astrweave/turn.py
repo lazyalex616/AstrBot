@@ -21,7 +21,7 @@ from astrbot.core.skills.skill_manager import SkillManager
 from astrbot.core.star.agent_capabilities import filter_skills, filter_tools
 from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
 
-from . import Assistant, Batch, Job, Room, Rule
+from . import Assistant, Batch, Job, Room, Rule, stop_requested
 
 JOIN_SECONDS = 0.65
 
@@ -38,6 +38,16 @@ def room_for(event: AstrMessageEvent) -> Room:
         str(event.get_self_id() or ""),
         event.is_private_chat(),
     )
+
+
+def _admin(event):
+    return (
+        event.is_admin() and event.get_extra("_api_key_allow_admin_role") is not False
+    )
+
+
+def _id(event) -> str:
+    return str(getattr(event.message_obj, "message_id", "") or "")
 
 
 def _skill_text(names: list[str], persona: dict, config: dict) -> str:
@@ -89,14 +99,14 @@ class Turn(BaseAgentRunHooks):
         self.state = state
         self.rule = rule
         self.job = job
-        self.revision = state.settings.revision
         self.sender = event.get_sender_id()
-        self.admin = (
-            event.is_admin()
-            and event.get_extra("_api_key_allow_admin_role") is not False
-        )
-        self.message = str(event.message_obj.message_id)
+        self.admin = _admin(event)
+        self.message = _id(event)
         self.fragments = event.get_extra("_aw_fragments") or [event]
+        self.origins = tuple(map(_id, self.fragments))
+        self.inputs = set(self.origins)
+        self.refresh = False
+        self.task: asyncio.Task
         self.cutoff = event.get_extra("_aw_timestamp")
         self.explicit = False
         self.direct = False
@@ -115,37 +125,44 @@ class Turn(BaseAgentRunHooks):
         self.adapter = context.get_platform_inst(room.platform_id)
         self.deadline = asyncio.get_running_loop().time() + rule.timeout_seconds
 
+    def _current(self):
+        event = self.event
+        if event.get_platform_name() == "astrweave_whatsapp":
+            connection = getattr(self.adapter, "connection", None) or {}
+            if (
+                connection.get("me") != self.room.account
+                or connection.get("state") != "online"
+                or any(
+                    getattr(item, "generation", None)
+                    != getattr(self.adapter, "generation", None)
+                    for item in self.fragments
+                )
+            ):
+                return False
+        return (
+            self.adapter is not None
+            and self.context.get_platform_inst(self.room.platform_id) is self.adapter
+            and all(
+                not item.is_stopped()
+                and room_for(item) == self.room
+                and item.get_sender_id() == self.sender
+                and self.admin == _admin(item)
+                and item.unified_msg_origin == self.umo
+                for item in self.fragments
+            )
+            and self.context.get_config(self.umo)
+            .get("provider_settings", {})
+            .get("enable", True)
+        )
+
     def _guard(self) -> None:
         if asyncio.get_running_loop().time() >= self.deadline:
             raise TimeoutError
-        connection = getattr(self.adapter, "connection", None)
-        if self.event.get_platform_name() == "astrweave_whatsapp" and (
-            not isinstance(connection, dict)
-            or connection.get("me") != self.room.account
-            or connection.get("state") != "online"
-            or getattr(self.event, "generation", None)
-            != getattr(self.adapter, "generation", None)
-        ):
-            raise asyncio.CancelledError
         if (
             self.job.state != "running"
-            or self.state.settings.revision != self.revision
-            or not self.state.settings.enabled
+            or self.state.settings.for_room(self.room) != self.rule
             or not self.rule.admits(self.sender)
-            or self.event.get_sender_id() != self.sender
-            or self.admin
-            != (
-                self.event.is_admin()
-                and self.event.get_extra("_api_key_allow_admin_role") is not False
-            )
-            or room_for(self.event) != self.room
-            or self.event.unified_msg_origin != self.umo
-            or self.event.is_stopped()
-            or self.adapter is None
-            or self.context.get_platform_inst(self.room.platform_id) is not self.adapter
-            or not self.context.get_config(self.umo)
-            .get("provider_settings", {})
-            .get("enable", True)
+            or not self._current()
         ):
             raise asyncio.CancelledError
 
@@ -212,10 +229,11 @@ class Turn(BaseAgentRunHooks):
             self.state.append(
                 self.room,
                 self.scope,
-                str(fragment.message_obj.message_id) if fragment else self.message,
+                _id(fragment) if fragment else self.message,
                 role,
                 content,
                 persist=self.rule.memory,
+                inputs=() if fragment else self.origins,
                 created=fragment.get_extra("_aw_timestamp")
                 if fragment
                 else time.time(),
@@ -249,6 +267,8 @@ class Turn(BaseAgentRunHooks):
                 "Would a short unsolicited, relevant reply be helpful now without interrupting other speakers?"
             ]
         )
+        # Charge one decision window even if the classifier says no or fails.
+        rates.append(time.monotonic())
         for question in tests:
             self._guard()
             vote = await self.context.llm_generate(
@@ -265,32 +285,35 @@ class Turn(BaseAgentRunHooks):
             if vote.completion_text.strip().upper() != "YES":
                 return False
         self._guard()
-        self.state.windows.pop(self.room, None)
-        rates.append(time.monotonic())
         return True
 
     async def _search(self, event, query: str) -> str:
         await self._revalidate()
         rows = self.state.search(
-            self.room, self.scope, query, self.message, self.cutoff
+            self.room,
+            self.scope,
+            query,
+            self.message,
+            self.cutoff,
+            inputs=self.inputs,
         )
         return json.dumps(rows, ensure_ascii=False)
 
     async def _draw(self, event, prompt: str) -> str:
         if self.drawing_started or not prompt.strip():
             return "No new image request was made."
-        self.drawing_started = True
         await self._revalidate()
         from ..images import image_generator
 
         generator = image_generator(self.provider)
         if not self.rule.drawing or not callable(generator):
             return "Image generation is unavailable."
+        self.drawing_started = True
         try:
             output = await generator(prompt, self.images)
         except Exception as exc:
             logger.warning("Image generation unavailable (%s)", type(exc).__name__)
-            return "Image generation failed. Do not retry or claim success."
+            return "Image generation failed."
         if not isinstance(output, str) or not output:
             return "Image generation failed."
         if not output.startswith(("https://", "http://", "base64://")):
@@ -358,13 +381,17 @@ class Turn(BaseAgentRunHooks):
             instructions += "When asked to draw or edit an image, call astrweave_draw. Never promise a later image."
         else:
             instructions += "Image generation is unavailable. Do not claim to draw or attach pictures."
-        skills = await asyncio.to_thread(
-            _skill_text,
-            self.rule.skills,
-            self.persona,
-            self.context.get_config(self.umo),
+        skills = (
+            await asyncio.to_thread(
+                _skill_text,
+                self.rule.skills,
+                self.persona,
+                self.context.get_config(self.umo),
+            )
+            if self.rule.skills
+            else ""
         )
-        self._guard()
+        await self._revalidate()
         reply = await self.context.tool_loop_agent(
             event=self.event,
             chat_provider_id=self.provider_id,
@@ -402,55 +429,58 @@ class Turn(BaseAgentRunHooks):
         ):
             return
         self.deadline = asyncio.get_running_loop().time() + 10
-        self._guard()
-        if any(
-            self.state.recalled(self.room, str(item.message_obj.message_id))
-            for item in self.fragments
-        ):
-            return
         zh = any("\u4e00" <= c <= "\u9fff" for c in self.event.get_message_str())
         text = (
             "这次没能生成回复，请稍后再试。"
             if zh
             else "I couldn't generate a reply. Please try again later."
         )
-        chain = MessageChain()
-        if self.rule.quote:
-            chain.chain.append(Reply(id=self.message))
-        self.delivering = True
-        self.state.sending.add(self.job.id)
         async with asyncio.timeout(10):
-            await self.event.send(chain.message(text))
-        self.state.sending.discard(self.job.id)
+            await self._send(MessageChain().message(text))
+
+    async def _send(self, chain):
+        self._guard()
+        if self.state.recalled_ids(self.room, self.origins):
+            raise asyncio.CancelledError
+        if self.rule.quote:
+            chain.chain.insert(0, Reply(id=self.message))
+        self.event.set_extra("_aw_deadline", self.deadline)
+        self.event.set_extra("_aw_origins", self.origins)
+        self.delivering = True
+        await self.event.send(chain)
+        self._guard()
+        self.delivering = False
 
     async def run(self) -> None:
         """Handle one claimed message and send a single native message chain."""
         self._guard()
         event = self.event
+        for item in self.fragments:
+            if load := getattr(item, "load_media", None):
+                await load()
+                self._guard()
         parts = [p for item in self.fragments for p in item.get_messages()]
         quote = next((m for m in reversed(parts) if isinstance(m, Reply)), None)
-        if quote and self.state.recalled(self.room, str(quote.id)):
-            return
+
         text = "\n".join(
             item.get_message_str().strip()
             for item in self.fragments
             if item.get_message_str().strip()
         )
         command = (event.get_extra("_consumed_wake_prefix") or "") + text
-        if any(
-            item.get_message_str().strip().rstrip(".!。！").casefold()
-            in {
-                "别回了",
-                "不要回复",
-                "stop replying",
-                "don't reply",
-            }
-            for item in self.fragments
-        ):
-            for job_id, room in list(self.state.rooms.items()):
-                if job_id != self.job.id and room == self.room:
+        if any(stop_requested(item.get_message_str()) for item in self.fragments):
+            for job_id, turn in self.state.tasks.items():
+                if (
+                    job_id != self.job.id
+                    and turn.room == self.room
+                    and (self.admin or turn.sender == self.sender)
+                ):
                     self.state.cancel(job_id)
             return
+        if quote:
+            if self.state.recalled(self.room, str(quote.id)):
+                return
+            self.inputs.add(str(quote.id))
         trigger = self.rule.trigger(
             command,
             private=self.room.private,
@@ -508,6 +538,7 @@ class Turn(BaseAgentRunHooks):
             self.rule.context_limit,
             persist=self.rule.memory,
             before=self.cutoff,
+            inputs=self.inputs,
         )
         summary = {"speaker": event.get_sender_name() or self.sender, "message": text}
         for fragment in self.fragments:
@@ -548,21 +579,17 @@ class Turn(BaseAgentRunHooks):
         for part in media:
             if isinstance(part, Image) and len(self.images) < 4:
                 self.images.append(await part.convert_to_file_path())
-            elif isinstance(part, Record) and self.room.private and not audio:
+            elif isinstance(part, Record) and not audio:
                 audio.append(await part.convert_to_file_path())
         if direct and command.startswith("/draw "):
-            await self._draw(event, command[6:])
-            answer = "" if self.output_image else "Image generation is unavailable."
+            outcome = await self._draw(event, command[6:])
+            answer = "" if self.output_image else outcome
         else:
             answer = await self._answer(prompt, history, direct, audio)
         if not answer and not self.output_image:
             raise RuntimeError("Empty provider response")
         await self._revalidate()
-        if self.state.recalled(self.room, self.message):
-            raise asyncio.CancelledError
         chain = MessageChain()
-        if self.rule.quote:
-            chain.chain.append(Reply(id=self.message))
         if answer:
             chain.message(answer)
         if self.sources:
@@ -574,12 +601,14 @@ class Turn(BaseAgentRunHooks):
                 chain.base64_image(self.output_image[9:])
             else:
                 chain.file_image(self.output_image)
-        self.delivering = True
-        self.state.sending.add(self.job.id)
-        await event.send(chain)
-        self._guard()
-        self.state.sending.discard(self.job.id)
-        self._remember("assistant", answer)
+        await self._send(chain)
+        self.job.state = "completed"
+        try:
+            self._remember("assistant", answer)
+        except Exception as exc:
+            logger.warning(
+                "Sent reply but failed to record history (%s)", type(exc).__name__
+            )
 
 
 async def handle_event(
@@ -590,12 +619,11 @@ async def handle_event(
     if recalled := event.get_extra("astrweave_recall_id"):
         state.recall(room, str(recalled))
         return
-    rule = state.settings.match(room.platform_id, room.session_id)
+    rule = state.settings.for_room(room)
     sender = event.get_sender_id()
-    message = str(getattr(event.message_obj, "message_id", "") or "")
+    message = _id(event)
     if (
-        not state.settings.enabled
-        or not rule
+        not rule
         or not rule.admits(sender)
         or sender == room.account
         or not message
@@ -607,9 +635,7 @@ async def handle_event(
     stamp = float(getattr(event.message_obj, "timestamp", now) or now)
     if stamp > 10**11:
         stamp /= 1000
-    event.set_extra(
-        "_aw_timestamp", min(now, stamp + (now % 1 if stamp.is_integer() else 0))
-    )
+    event.set_extra("_aw_timestamp", now if int(stamp) == int(now) else min(stamp, now))
     batch = state.batches.get(room)
     if batch:
         anchor = batch.events[0]
@@ -638,8 +664,8 @@ async def handle_event(
             try:
                 await batch.done.wait()
             except asyncio.CancelledError:
-                batch.invalid = True
-                state.recall(room, message)
+                batch.events.remove(event)
+                state.cancel_using(room, message)
                 raise
             return
         batch.close.set()
@@ -655,18 +681,15 @@ async def handle_event(
             state.batches.pop(room, None)
         if batch.invalid or not state.settings.enabled:
             return
-        rule = state.settings.match(room.platform_id, room.session_id)
+        rule = state.settings.for_room(room)
         if not rule or not rule.admits(sender):
             return
-        if any(
-            state.recalled(room, str(item.message_obj.message_id))
-            or item.is_stopped()
-            or room_for(item) != room
-            or item.get_sender_id() != sender
-            for item in batch.events
-        ):
+        recalled = state.recalled_ids(room, map(_id, batch.events))
+        active = [item for item in batch.events if _id(item) not in recalled]
+        if not active:
             return
-        event.set_extra("_aw_fragments", batch.events)
+        event = active[0]
+        event.set_extra("_aw_fragments", active)
         await _process(context, state, event, room, rule)
     finally:
         if state.batches.get(room) is batch:
@@ -682,49 +705,34 @@ async def _process(
     try:
         for attempt in range(2):
             turn = Turn(context, state, event, room, rule, job)
-            task = asyncio.create_task(turn.run())
-            state.tasks[job.id] = task
+            state.tasks[job.id] = turn
+            turn.task = asyncio.create_task(turn.run())
             try:
                 async with asyncio.timeout_at(turn.deadline):
-                    await task
+                    await turn.task
                 if job.state == "running":
-                    job.state = "completed"
+                    job.state = "skipped"
                 return
             except asyncio.CancelledError:
                 if (current := asyncio.current_task()) and current.cancelling():
-                    if job.state == "running":
-                        job.state = "uncertain" if turn.delivering else "cancelled"
+                    job.state = "uncertain" if turn.delivering else "cancelled"
                     raise
-                latest = state.settings.match(room.platform_id, room.session_id)
+                latest = state.settings.for_room(room)
                 if (
-                    attempt == 0
+                    not attempt
                     and (
-                        job.id in state.refresh
+                        turn.refresh
                         or (turn.persona_changed and job.state == "running")
                     )
                     and turn.explicit
                     and not turn.tool_started
                     and not turn.delivering
                     and not turn.drawing_started
-                    and state.settings.enabled
                     and latest
                     and latest.admits(turn.sender)
-                    and event.get_sender_id() == turn.sender
-                    and (
-                        event.is_admin()
-                        and event.get_extra("_api_key_allow_admin_role") is not False
-                    )
-                    == turn.admin
-                    and event.unified_msg_origin == turn.umo
-                    and room_for(event) == room
-                    and not event.is_stopped()
-                    and context.get_platform_inst(room.platform_id) is turn.adapter
-                    and not any(
-                        state.recalled(room, str(item.message_obj.message_id))
-                        for item in turn.fragments
-                    )
+                    and turn._current()
+                    and not state.recalled_ids(room, turn.origins)
                 ):
-                    state.refresh.discard(job.id)
                     rule = latest
                     job.state = "running"
                     continue
@@ -732,31 +740,25 @@ async def _process(
                     job.state = "uncertain" if turn.delivering else "cancelled"
                 return
             except Exception as exc:
+                if job.state == "running" and not turn.delivering:
+                    turn.task = asyncio.create_task(turn.explain())
+                    try:
+                        await turn.task
+                    except asyncio.CancelledError:
+                        if (current := asyncio.current_task()) and current.cancelling():
+                            job.state = "uncertain" if turn.delivering else "cancelled"
+                            raise
+                    except Exception as delivery_error:
+                        logger.warning(
+                            "Explanation failed (%s)", type(delivery_error).__name__
+                        )
                 if job.state == "running":
-                    if job.id not in state.sending:
-                        state.tasks[job.id] = asyncio.create_task(turn.explain())
-                        try:
-                            await state.tasks[job.id]
-                        except asyncio.CancelledError:
-                            if (
-                                current := asyncio.current_task()
-                            ) and current.cancelling():
-                                raise
-                        except Exception as delivery_error:
-                            logger.warning(
-                                "Assistant could not explain failure (%s)",
-                                type(delivery_error).__name__,
-                            )
-                    if job.state == "running":
-                        job.state = "uncertain" if job.id in state.sending else "failed"
+                    job.state = "uncertain" if turn.delivering else "failed"
                 logger.warning(
                     "Assistant job %s %s (%s)", job.id, job.state, type(exc).__name__
                 )
                 return
     finally:
-        state.refresh.discard(job.id)
         state.tasks.pop(job.id, None)
-        state.rooms.pop(job.id, None)
-        state.sending.discard(job.id)
         if state.windows.get(room, (0, ""))[1] == job.id:
             state.windows.pop(room, None)

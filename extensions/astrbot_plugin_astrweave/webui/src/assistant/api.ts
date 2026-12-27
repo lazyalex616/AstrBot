@@ -1,3 +1,11 @@
+import { onBeforeUnmount } from 'vue';
+
+export function onVisibility(handler: (visible: boolean) => void) {
+  const change = () => handler(!document.hidden);
+  document.addEventListener('visibilitychange', change);
+  onBeforeUnmount(() => document.removeEventListener('visibilitychange', change));
+}
+
 export type Rule = {
   instructions: string;
   platform_id: string;
@@ -22,7 +30,7 @@ export type Job = {
   id: string;
   platform_id: string;
   session_id: string;
-  state: 'running' | 'cancelled' | 'completed' | 'failed' | 'uncertain';
+  state: 'skipped' | 'running' | 'cancelled' | 'completed' | 'failed' | 'uncertain';
   started_at: number;
 };
 
@@ -30,6 +38,8 @@ export type Assistant = {
   revision: number;
   enabled: boolean;
   rules: Rule[];
+  defaults: Omit<Rule, 'platform_id' | 'session_id' | 'provider_id'>;
+  limits: {name: number; names: number; rules: number; instructions: number};
   platforms: string[];
   personas: string[];
   providers: string[];
@@ -45,7 +55,8 @@ export type Pairing = {
   state: 'disabled' | 'connecting' | 'qr' | 'online' | 'offline' | 'error' | 'unavailable' | 'pending';
   qr?: string;
   url?: string;
-  code?: string;
+  attempt?: string;
+  reason?: string;
   expires_at?: number;
   stage?: 'risk' | 'login' | 'waiting' | 'checking' | 'select' | 'ready' | 'expired' | 'failed' | 'busy';
   owned?: boolean;
@@ -58,7 +69,6 @@ export type Pairing = {
   tools?: boolean;
   tools_available?: boolean;
   quota?: {state: string; remaining_percent?: number; reset_at?: string};
-  message?: string;
 };
 export type Connections = Partial<Record<Channel, Pairing>>;
 
@@ -68,9 +78,11 @@ export type RecentSession = {
   private: boolean;
   received_at: number;
   name?: string;
+  lease?: string;
 };
 
 export type Recent = {
+  lease: string;
   code: string;
   expires_at: number;
   sessions: RecentSession[];
@@ -78,6 +90,8 @@ export type Recent = {
 
 export function connectionLabel(kind: Channel, account?: Pairing) {
   if (!account) return 'state.unknown';
+  if (kind === 'wechat' && account.reason === 'needs_review') return 'state.needs_review';
+  if (account.reason === 'logged_out') return 'state.logged_out';
   if (account.state === 'unavailable') return 'state.unavailable';
   if (kind === 'gemini' && account.stage === 'login' && account.state !== 'pending') {
     return account.provider_id ? 'configured' : 'loginRequired';
@@ -97,7 +111,7 @@ export type Trial = {
 
 export type Preview = {
   direct: boolean;
-  reason: 'disabled' | 'denied' | 'private' | 'mentioned' | 'quoted' | 'keyword' |
+  reason: 'stop' | 'disabled' | 'denied' | 'private' | 'mentioned' | 'quoted' | 'keyword' |
     'aware' | 'chat' | 'no_trigger';
 };
 
@@ -112,10 +126,18 @@ export const assistantApi = {
   get: () => request<Assistant>('assistant'),
   save: ({ revision, enabled, rules }: Assistant) =>
     request<Assistant>('assistant', { revision, enabled, rules }),
-  clear: ({ platform_id, session_id }: Rule) =>
-    request('assistant/memory/clear', { platform_id, session_id }),
+  jobs: () => request<Pick<Assistant, 'jobs'>>('assistant/jobs'),
+  clear: ({ platform_id, session_id }: Rule, revision: number) =>
+    request('assistant/memory/clear', { platform_id, session_id, revision }),
   cancel: (id: string) => request('assistant/jobs/' + encodeURIComponent(id) + '/cancel', {}),
-  status: () => request<Connections>('connect/status'),
+  async status(kind: Channel | 'summary' = 'summary') {
+    const data = await window.AstrBotPluginView!.apiGet<Connections>('connect/status', { kind });
+    for (const channel of channels) {
+      const item = data[channel];
+      if (channel !== kind && item) data[channel] = { state: item.state, stage: item.stage, reason: item.reason };
+    }
+    return data;
+  },
   start: (kind: Channel, options?: { accepted: true; risk_version: number } | { relogin: true }) =>
     request<Pairing>('connect/start', { kind, ...options }),
   selectModel: (model: string, tools: boolean) =>
@@ -123,9 +145,10 @@ export const assistantApi = {
   recent: () => request<Recent>('assistant/recent'),
   match: () => request<Recent>('assistant/recent', {}),
   chats: () => request<Recent>('assistant/recent', { source: 'chats' }),
-  complete: (kind: Channel, value: string) => request<Pairing>('connect/complete', { kind, value }),
+  complete: (kind: Channel, value: string, attempt?: string) =>
+    request<Pairing>('connect/complete', { kind, value, attempt }),
   preview: (rule: Rule, trial: Trial) =>
     request<Preview>('assistant/preview', { rule, ...trial }),
-  test: (rule: Rule, text: string) =>
-    request<{ text: string }>('assistant/test', { rule, text }),
+  test: (rule: Rule, text: string, privateChat: boolean) =>
+    request<{ text: string }>('assistant/test', { rule, text, private: privateChat }),
 };

@@ -1,8 +1,14 @@
 **
 !extensions/
 !extensions/**
-!clients/whatsapp/
-!clients/whatsapp/**
+clients/whatsapp/**
+!clients/whatsapp/Cargo.toml
+!clients/whatsapp/Cargo.lock
+!clients/whatsapp/build.rs
+!clients/whatsapp/src/
+!clients/whatsapp/src/*.rs
+!clients/whatsapp/app.ico
+!clients/whatsapp/app.png
 !deploy/astrweave/
 !deploy/astrweave/**
 !LICENSE
@@ -19,3 +25,8 @@
 **/*.log
 **/webui
 **/tests
+**/private-profile
+**/media
+**/*.redb*
+**/*.sqlite3*
+**/*.db*

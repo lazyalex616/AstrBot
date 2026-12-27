@@ -239,3 +239,52 @@ def test_secret_file_and_noninteractive_output_are_private(cli, monkeypatch, tmp
     with pytest.raises(SystemExit):
         run("doctor")
     assert len(calls) == 1
+
+def test_probe_errors_are_unknown_and_jobs_are_narrow(monkeypatch,cli):
+    monkeypatch.delenv("DOCKER_CONTEXT",raising=False)
+    monkeypatch.setenv("DOCKER_HOST","unix:///var/run/docker.sock")
+    monkeypatch.setattr(aw,"_inspect",lambda *args:"linux/amd64" if args[1]=="info" else None)
+    assert aw._docker_details()["image_tag_detected"] is None
+    run,calls,replies=cli
+    replies.append({"jobs":[]})
+    assert run("jobs")==[]
+    assert calls == [("GET",aw.ROOT+"/jobs",None)]
+    with pytest.raises(SystemExit):
+        run("apply",{"revision":0,"enabled": True, "rules":[{"platform_id":"p","session_id":"*"}]})
+    assert len(calls)==1
+
+
+def test_plugin_install_repairs_missing_files_and_resumes(tmp_path,monkeypatch):
+    import os
+    spec=importlib.util.spec_from_file_location("entry", Path(aw.__file__).with_name("entry.py"))
+    entry=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(entry)
+    entry.DATA=tmp_path/"data"
+    entry.BUNDLE=tmp_path/"bundle"
+    entry.PRIVATE=entry.DATA/"private"
+    entry.TOKEN=entry.PRIVATE/"token"
+    monkeypatch.setattr(entry,"os",SimpleNamespace(umask=lambda _:None,environ={}))
+    monkeypatch.setattr(Path,"home",lambda:tmp_path/"home")
+    name="astrbot_plugin_fixture"
+    src=entry.BUNDLE/"plugins"/name
+    dest=entry.DATA/"plugins"/name
+    src.mkdir(parents=True)
+    (src/"old.py").write_text("v1")
+    with monkeypatch.context() as patch:
+        patch.setattr(entry.shutil,"copy2",lambda *_: (_ for _ in ()).throw(OSError("interrupted")))
+        with pytest.raises(OSError,match="interrupted"):
+            entry.prepare()
+    entry.prepare()
+    assert (dest/"old.py").read_text()=="v1"
+    (dest/"old.py").unlink()
+    entry.prepare()
+    assert (dest/"old.py").read_text()=="v1"
+    os.replace(src/"old.py",src/"new.py")
+    (dest/"user.cfg").write_text("keep")
+    entry.prepare()
+    assert not (dest/"old.py").exists()
+    assert (dest/"user.cfg").read_text()=="keep"
+    (dest/"new.py").write_text("local")
+    with pytest.raises(RuntimeError,match="Changed plugin"):
+        entry.prepare()
+    assert (dest/"new.py").read_text()=="local"

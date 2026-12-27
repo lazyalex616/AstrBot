@@ -118,8 +118,12 @@ async def verify():
             core_lifecycle=core,
             services=SimpleNamespace(bots=connections.BotConfigService(core)),
         )
-        for kind in ("wechat", "whatsapp"):
-            await connections._bot(state, kind)
+        await connections._bot(state, "wechat")
+        core.event_bus.stopped_platforms.add("aw_whatsapp")
+        result = await client.post(base + "connect/start", json={"kind": "whatsapp"})
+        assert result.status_code == 200, result.status_code
+        assert "aw_whatsapp" not in core.event_bus.stopped_platforms
+        assert (await client.get(path + "/jobs")).json()["data"] == {"jobs": []}
         assert {b["id"] for b in core.astrbot_config["platform"]} >= {
             "aw_wechat",
             "aw_whatsapp",
@@ -239,7 +243,19 @@ async def verify():
         for endpoint in (base + "connect/status", path + "/recent"):
             assert (await client.get(endpoint)).status_code == 403
         assert (await client.post(path + "/recent", json={})).status_code == 403
+        assert (await client.post(path + "/memory/clear", json={})).status_code == 403
         print("scope and session match ok")
+        previous = await core.provider_manager.get_provider_by_id("aw_chatgpt")
+        success, _ = await core.plugin_manager.reload("astrbot_plugin_astrweave")
+        assert success
+        restored = await core.provider_manager.get_provider_by_id("aw_chatgpt")
+        assert (
+            restored
+            and previous is not restored
+            and restored.get_model() == "chatgpt-fixture"
+        )
+        assert (await client.get(path)).status_code == 200
+        print("assistant reload and provider restore ok")
     await db_helper.engine.dispose()
 
 

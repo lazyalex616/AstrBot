@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { Check, MessageSquare, RefreshCw, Users } from '@lucide/vue';
 import { locale, tm } from '../i18n';
-import { assistantApi, type Recent, type RecentSession, type Rule } from './api';
+import { assistantApi, onVisibility, type Recent, type RecentSession, type Rule } from './api';
 
 const props = defineProps<{ disabled: boolean; draft: Rule; rules: Rule[] }>();
 const emit = defineEmits<{ choose: [session: RecentSession] }>();
@@ -22,14 +22,14 @@ let tick: number | undefined;
 let disposed = false;
 
 async function load(source: 'chats' | 'start' | 'poll') {
-  if (request.value || (source !== 'poll' && props.disabled)) return;
+  if (document.hidden || request.value || (source !== 'poll' && props.disabled)) return;
   request.value = source;
   window.clearTimeout(timer);
   try {
     // Synced chat metadata is requested only after a click. Never poll it.
     const data = await (source === 'chats' ? assistantApi.chats()
       : source === 'start' ? assistantApi.match() : assistantApi.recent());
-    if (disposed) return;
+    if (disposed || document.hidden) return;
     now.value = Date.now();
     chats.value = source === 'chats';
     expired.value = !chats.value && !data.code && (expired.value || !!recent.value?.code);
@@ -39,7 +39,7 @@ async function load(source: 'chats' | 'start' | 'poll') {
   } catch {
     error.value = source === 'chats' ? 'recentChatsError' : source === 'start' ? 'recentStartError' : 'recentReadError';
     recent.value = undefined;
-    chats.value = false;
+    chats.value = source === 'chats';
   } finally {
     request.value = undefined;
   }
@@ -48,9 +48,14 @@ async function load(source: 'chats' | 'start' | 'poll') {
 function choose(session: RecentSession) {
   if (props.disabled || request.value || !recent.value) return;
   if (!chats.value && recent.value.expires_at * 1000 <= Date.now()) return;
-  emit('choose', session);
+  emit('choose', { ...session, lease: recent.value.lease });
 }
 
+onVisibility(visible => {
+  window.clearTimeout(timer);
+  recent.value = undefined;
+  if (visible && !chats.value) void load('poll');
+});
 onMounted(() => {
   void load('poll');
   tick = window.setInterval(() => {
@@ -78,11 +83,11 @@ onBeforeUnmount(() => {
     </div>
     <p>{{ tm('recentHelp') }}</p>
     <div class="aw-actions my-3">
-      <v-btn :disabled="disabled || !!request" :loading="request === 'start'" rounded="pill"
+      <v-btn :disabled="disabled || !!request" :loading="request === 'start'"
         :variant="active ? 'text' : 'tonal'" color="primary" @click="load('start')">
         {{ tm(active || expired ? 'replaceCode' : 'getCode') }}
       </v-btn>
-      <v-btn :disabled="disabled || !!request" :loading="request === 'chats'" rounded="pill"
+      <v-btn :disabled="disabled || !!request" :loading="request === 'chats'"
         variant="outlined" color="primary" @click="load('chats')">{{ tm('recentChats') }}</v-btn>
     </div>
     <p>{{ tm('recentPrivacy') }}</p>
@@ -95,11 +100,12 @@ onBeforeUnmount(() => {
       <p>{{ tm('codeScope') }}</p>
     </template>
     <p v-else-if="expired" class="mt-2" role="status">{{ tm('codeExpired') }}</p>
-    <p v-if="chats || active" role="status" class="mt-2">
+    <p v-if="recent && (chats || active)" role="status" class="mt-2">
       {{ tm(sessions.length ? 'chooseRecent' : chats ? 'emptyChats' : 'waitingRecent') }}
     </p>
     <div v-if="sessions.length" class="aw-matches">
       <button v-for="session in sessions" :key="session.session_id" type="button" class="aw-match"
+        :aria-pressed="draft.platform_id === session.platform_id && draft.session_id === session.session_id"
         :disabled="disabled || !!request" @click="choose(session)">
         <component :is="session.private ? MessageSquare : Users" :size="19" />
         <span>

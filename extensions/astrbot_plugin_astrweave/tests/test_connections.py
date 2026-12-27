@@ -2,11 +2,16 @@
 
 import asyncio
 import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
 import pytest
+from astrbot_plugin_astrweave import connections as c
 from astrbot_plugin_astrweave import subscription as sub
+
+from extensions.astrbot_plugin_whatsapp_rust.adapter import WhatsAppAdapter
 
 
 @pytest.mark.asyncio
@@ -44,13 +49,15 @@ async def test_begin_and_callback_reject_invalid_identity(tmp_path):
     with pytest.raises(ValueError, match="denied"):
         await session.complete("owner", rejected)
     assert session.pending is None
+    owner_link = session.start("session-A")
+    assert session.pending_for("session-B") is None
+    assert session.pending_for("session-A") == owner_link
 
 
 @pytest.mark.asyncio
 async def test_verified_plan_requires_token_scope_and_registration(
     tmp_path, monkeypatch
 ):
-    from types import SimpleNamespace
 
     session = sub.PlanSession(tmp_path)
     token = {
@@ -97,6 +104,18 @@ async def test_verified_plan_requires_token_scope_and_registration(
             assert "access_token" not in session.saved()
     later = parse_qs(urlsplit(session.start("owner")["url"]).query)
     assert later["client_id"] == ["example"] and "agent_name_hint" not in later
+    claims["nonce"] = later["nonce"][0]
+    callback = (
+        sub.CALLBACK + "?" + urlencode({"state": later["state"][0], "code": "sample"})
+    )
+    monkeypatch.setattr(session, "models", AsyncMock(return_value=["new-model"]))
+    before = session.saved()
+    token["refresh_token"] = "replacement"
+    with pytest.raises(RuntimeError):
+        await session.complete(
+            "owner", callback, prepare=AsyncMock(side_effect=RuntimeError)
+        )
+    assert session.saved() == before
 
 
 @pytest.mark.asyncio
@@ -129,9 +148,11 @@ async def test_one_refresh_owner_and_transport(tmp_path, monkeypatch):
             "type": "astrweave_chatgpt",
             "enable": True,
             "api_base": "https://invalid.test/",
+            "modalities": ["text"],
         },
         {},
     )
+    assert provider.provider_config["modalities"] == ["text"]
     req = httpx.Request("POST", sub.RESOURCE + "/responses")
     await provider._authorize(req)
     assert req.headers["authorization"] == "Bearer test-only"
@@ -141,12 +162,30 @@ async def test_one_refresh_owner_and_transport(tmp_path, monkeypatch):
         )
     assert provider.get_current_key() != "test-only"
     await provider.client.close()
+    before = {**plan.saved(), "expires": 0}
+    plan.persist(before)
+    monkeypatch.setattr(
+        plan, "exchange", AsyncMock(return_value={"scope": "chatgpt.tokens.use.direct"})
+    )
+    with pytest.raises(ValueError, match="permission"):
+        await plan.access()
+    assert plan.needs_login and plan.saved() == before
 
 
 def test_images_require_explicit_capability():
     from astrbot_plugin_astrweave.images import image_generator
 
     assert image_generator(None) is None
+    cfg = {"type": "openai_responses"}
+    compatible = SimpleNamespace(
+        provider_config=cfg, client=SimpleNamespace(images=object())
+    )
+    assert image_generator(compatible) is None
+    compatible.client.base_url = "https://api.openai.com/v1/"
+    assert callable(image_generator(compatible))
+    compatible.client.base_url = "https://custom.invalid/v1/"
+    cfg["image_model"] = "custom-image"
+    assert callable(image_generator(compatible))
 
     class Provider:
         async def generate_image(self, prompt, image_urls):
@@ -160,9 +199,6 @@ class SetupFixture:
     """Model the v0.16.0 Onboarding receipts, without starting any process."""
 
     def __init__(self):
-        from types import SimpleNamespace
-        from unittest.mock import AsyncMock, Mock
-
         self.closed = False
         self.notice = {
             "version": 1,
@@ -304,9 +340,6 @@ class SetupFixture:
 
 @pytest.mark.asyncio
 async def test_google_login_uses_verified_gemini_catalog(monkeypatch, tmp_path):
-    from types import SimpleNamespace
-
-    from astrbot_plugin_astrweave import connections as c
 
     state = SimpleNamespace(
         core_lifecycle=object(), google_path=tmp_path / "selection.json"
@@ -331,6 +364,12 @@ async def test_google_login_uses_verified_gemini_catalog(monkeypatch, tmp_path):
     payload = c.Finish(kind="gemini", value="sample")
     with pytest.raises(c.ApiError):
         await c.complete(payload, state, "other")
+    with pytest.raises(c.ApiError):
+        await c.complete(
+            payload.model_copy(update={"attempt": "obsolete"}), state, "owner"
+        )
+    assert svc.login.busy
+    payload.attempt = current["attempt"]
     choice = (await c.complete(payload, state, "owner"))["data"]
     assert choice["stage"] == "select" and not svc.applied
     assert [m["id"] for m in choice["models"] if m["pro"]] == ["opaque", "opaque-high"]
@@ -357,6 +396,7 @@ async def test_google_login_uses_verified_gemini_catalog(monkeypatch, tmp_path):
         "reset_at": "later",
     }
     assert "private-" not in state.google_path.read_text()
+    svc.quota.refresh.assert_awaited_once_with(force=False)
     svc.usage["error"] = {"code": "AUTH"}
     assert c._google_status(svc, state, "owner")["stage"] == "expired"
     svc.usage.clear()
@@ -370,9 +410,6 @@ async def test_google_login_uses_verified_gemini_catalog(monkeypatch, tmp_path):
 
 @pytest.mark.asyncio
 async def test_google_does_not_trust_stale_or_mismatched_provider_receipts():
-    from types import SimpleNamespace
-
-    from astrbot_plugin_astrweave import connections as c
 
     svc = SetupFixture()
     svc.notice["acknowledged"] = True
@@ -389,37 +426,44 @@ async def test_google_does_not_trust_stale_or_mismatched_provider_receipts():
     svc.login.busy = False
     svc.login.state = "failed"
     svc.report = {"status": "blocked", "error_code": "TIMEOUT"}
-    assert c._google_status(svc, state, "owner")["stage"] == "expired"
+    assert c._google_status(svc, state, "owner")["stage"] == "failed"
     c._start_google(c.Start(kind="gemini"), svc, state, "owner")
-    assert svc.login.busy
+    assert not svc.login.busy
+    await state.google_task
+    assert svc.login.busy  # The new probe explicitly reported AUTH.
 
 
 @pytest.mark.asyncio
 async def test_pairing_reuses_pending_qr_and_reconnects_offline():
-    from types import SimpleNamespace
-
-    from astrbot_plugin_astrweave import connections as c
 
     calls = []
 
-    async def request(op):
-        calls.append(op)
+    async def reconnect():
+        calls.append("reconnect")
 
     inst = SimpleNamespace(
-        meta=lambda: SimpleNamespace(id="aw_whatsapp"),
+        meta=lambda: SimpleNamespace(id="aw_whatsapp", name=c.TYPES["whatsapp"]),
         connection={"state": "qr"},
         pairing_state=lambda: inst.connection.copy(),
-        request=request,
+        reconnect=reconnect,
         process=SimpleNamespace(returncode=None),
     )
     core = SimpleNamespace(
         platform_manager=SimpleNamespace(get_insts=lambda: [inst]),
         astrbot_config={
             "platform": [
-                {"id": "aw_whatsapp", "type": c.TYPES["whatsapp"], "enable": True}
+                {
+                    "id": "aw_whatsapp",
+                    "type": c.TYPES["whatsapp"],
+                    "enable": True,
+                    "astrweave_managed": True,
+                }
             ]
         },
     )
+    inst.config = core.astrbot_config["platform"][0]
+    inst.recovery_lock = asyncio.Lock()
+    inst.recover = lambda manager: WhatsAppAdapter.recover(inst, manager)
     state = SimpleNamespace(core_lifecycle=core)
     await c._bot(state, "whatsapp")
     assert not calls
@@ -433,10 +477,6 @@ async def test_google_restart_requires_fresh_exact_probe_and_forbids_cross_sessi
     tmp_path, monkeypatch
 ):
     import json
-    from types import SimpleNamespace
-    from unittest.mock import AsyncMock
-
-    from astrbot_plugin_astrweave import connections as c
 
     svc = SetupFixture()
     svc.notice["acknowledged"] = True
@@ -510,10 +550,6 @@ async def test_google_restart_requires_fresh_exact_probe_and_forbids_cross_sessi
 
 @pytest.mark.asyncio
 async def test_whatsapp_expired_qr_recovery_and_late_receipt():
-    from types import SimpleNamespace
-    from unittest.mock import AsyncMock
-
-    from astrbot_plugin_astrweave import connections as c
 
     rendered = {"state": "error", "reason": "expired"}
     adapter = SimpleNamespace(
@@ -523,7 +559,16 @@ async def test_whatsapp_expired_qr_recovery_and_late_receipt():
         reconnect=AsyncMock(),
         process=SimpleNamespace(returncode=None),
     )
-    config = {"id": "aw_whatsapp", "type": c.TYPES["whatsapp"], "enable": True}
+    config = {
+        "id": "aw_whatsapp",
+        "type": c.TYPES["whatsapp"],
+        "enable": True,
+        "astrweave_managed": True,
+    }
+
+    adapter.config = config
+    adapter.recovery_lock = asyncio.Lock()
+    adapter.recover = lambda manager: WhatsAppAdapter.recover(adapter, manager)
     manager = SimpleNamespace(get_insts=lambda: [adapter], reload=AsyncMock())
     state = SimpleNamespace(
         core_lifecycle=SimpleNamespace(
@@ -548,16 +593,21 @@ async def test_whatsapp_expired_qr_recovery_and_late_receipt():
     adapter.process.returncode = 1
     await c._bot(state, "whatsapp")
     assert manager.reload.await_count == 2
+    adapter.process = None
+    adapter.status = SimpleNamespace(value="error")
+    rendered["state"] = "connecting"
+    await c._bot(state, "whatsapp")
+    assert manager.reload.await_count == 3
 
 
 @pytest.mark.asyncio
 async def test_other_connectors_remain_independent(monkeypatch):
-    from types import SimpleNamespace
-    from unittest.mock import AsyncMock
 
-    from astrbot_plugin_astrweave import connections as c
-
-    manager = SimpleNamespace(get_provider_by_id=AsyncMock(return_value=object()))
+    instance = Mock(spec=sub.ChatGPTPlan)
+    instance.get_model.return_value = "plan-model"
+    manager = SimpleNamespace(
+        get_provider_by_id=AsyncMock(return_value=instance), providers_config=[]
+    )
     state = SimpleNamespace(
         core_lifecycle=SimpleNamespace(
             provider_manager=manager,
@@ -566,10 +616,14 @@ async def test_other_connectors_remain_independent(monkeypatch):
     )
     monkeypatch.setattr(c, "_wechat", AsyncMock(return_value={"state": "online"}))
     monkeypatch.setattr(c, "_agy", lambda core: None)
+
+    async def grant(owner, callback, *, prepare):
+        return await prepare(["plan-model"])
+
     plan = SimpleNamespace(
-        pending=None,
-        complete=AsyncMock(),
-        models=AsyncMock(return_value=["plan-model"]),
+        needs_login=False,
+        pending_for=lambda user: None,
+        complete=grant,
         saved=lambda: {
             "access_token": "example",
             "refresh_token": "example",
@@ -588,13 +642,18 @@ async def test_other_connectors_remain_independent(monkeypatch):
     assert statuses["wechat"]["state"] == statuses["chatgpt"]["state"] == "online"
     assert statuses["gemini"]["state"] == "unavailable"
     assert "example" not in str(statuses)
+    monkeypatch.setattr(c, "_wechat", AsyncMock(side_effect=TypeError))
+    plan.pending_for = lambda user: {"state": "pending", "url": "fixture-link"}
+    summary = (await c.status(state, "owner", kind="summary"))["data"]
+    assert summary["wechat"]["state"] == "error"
+    assert summary["chatgpt"] == {"state": "pending"}
+    assert (await c.status(state, "owner", kind="chatgpt"))["data"]["chatgpt"][
+        "url"
+    ] == "fixture-link"
 
 
 @pytest.mark.asyncio
 async def test_retired_model_reopens_catalog_without_switching_account():
-    from types import SimpleNamespace
-
-    from astrbot_plugin_astrweave import connections as c
 
     svc = SetupFixture()
     svc.notice["acknowledged"] = True
@@ -624,3 +683,181 @@ async def test_retired_model_reopens_catalog_without_switching_account():
     status = c._google_status(svc, state, "owner")
     assert status["stage"] == "select" and status["state"] != "online"
     assert checked == ["retired", ""] and not svc.applied and not svc.login.busy
+
+
+@pytest.mark.asyncio
+async def test_recreate_bot_releases_event_bus(monkeypatch):
+    from astrbot.dashboard.services import config_service
+
+    monkeypatch.setattr(config_service, "save_config", Mock())
+    core = SimpleNamespace(
+        event_bus=SimpleNamespace(stopped_platforms={"aw_whatsapp"}),
+        astrbot_config={"platform": []},
+        platform_manager=SimpleNamespace(
+            get_insts=lambda: [], load_platform=AsyncMock()
+        ),
+    )
+    host = SimpleNamespace(
+        services=SimpleNamespace(bots=config_service.BotConfigService(core))
+    )
+    monkeypatch.setattr(
+        c,
+        "request",
+        SimpleNamespace(_request=SimpleNamespace(app=SimpleNamespace(state=host))),
+    )
+    await c._bot(SimpleNamespace(core_lifecycle=core), "whatsapp")
+    assert not core.event_bus.stopped_platforms
+    core.platform_manager.load_platform.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_detach_reload_chatgpt_and_replace_retired_model(monkeypatch):
+    monkeypatch.setattr(sub.registry, "provider_registry", [])
+    monkeypatch.setattr(sub.registry, "provider_cls_map", {})
+    config = {
+        "id": "aw_chatgpt",
+        "type": sub.PROVIDER,
+        "model": "retired",
+        "enable": True,
+    }
+    inst = Mock(spec=sub.ChatGPTPlan)
+    inst.get_model.side_effect = lambda: config["model"]
+    manager = SimpleNamespace(
+        providers_config=[config],
+        reload_lock=asyncio.Lock(),
+        inst_map={"aw_chatgpt": inst},
+        get_merged_provider_config=lambda cfg: cfg,
+        get_provider_by_id=AsyncMock(return_value=inst),
+        update_provider=AsyncMock(side_effect=lambda key, cfg: config.update(cfg)),
+        load_provider=AsyncMock(),
+    )
+    manager.terminate_provider = AsyncMock(side_effect=manager.inst_map.pop)
+    await sub.attach(manager)
+    await c._register(SimpleNamespace(provider_manager=manager), "chatgpt", "active")
+    assert config["model"] == "active"
+    await sub.detach(manager)
+    assert not manager.inst_map and not sub.registry.provider_registry
+    await sub.attach(manager)
+    manager.load_provider.assert_awaited_once_with(config)
+    assert len(sub.registry.provider_registry) == 1
+
+
+@pytest.mark.asyncio
+async def test_native_login_recovery_and_identity(monkeypatch, tmp_path):
+    token = tmp_path / "token"
+    token.write_text("fixture")
+    monkeypatch.setattr(c, "_token_path", lambda: token)
+    monkeypatch.setenv("ASTRWEAVE_WECHAT", "1")
+    account = {"id": c.ACCOUNT, "authenticated": False, "connection": "offline"}
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, json=account))
+    client = httpx.AsyncClient
+    monkeypatch.setattr(
+        c.httpx, "AsyncClient", lambda **kw: client(transport=transport, **kw)
+    )
+    sessions = SimpleNamespace(
+        status=AsyncMock(return_value={"state": "succeeded"}),
+        start=AsyncMock(
+            return_value={
+                "state": "awaiting_scan",
+                "qr_available": True,
+                "qr_generation": 4,
+            }
+        ),
+        qr=AsyncMock(return_value={"image": "fixture-image"}),
+    )
+    star = SimpleNamespace(
+        activated=True, star_cls=SimpleNamespace(login_sessions=sessions)
+    )
+    bot = {
+        "type": c.TYPES["wechat"],
+        "id": "aw_wechat",
+        "enable": True,
+        "astrweave_managed": True,
+        "token_file": str(token),
+        "account_id": c.ACCOUNT,
+        "server_url": c.WX_URL,
+    }
+    inst = SimpleNamespace(
+        meta=lambda: SimpleNamespace(id="aw_wechat", name=bot["type"])
+    )
+    state = SimpleNamespace(
+        core_lifecycle=SimpleNamespace(
+            astrbot_config={"platform": [bot]},
+            platform_manager=SimpleNamespace(get_insts=lambda: [inst]),
+            star_context=SimpleNamespace(get_registered_star=lambda name: star),
+        )
+    )
+    assert (await c._wechat(state))["state"] == "offline"
+    assert (await c._wechat(state, True))["qr"] == "fixture-image"
+    sessions.start.assert_awaited_once_with(
+        {**bot, "admin_token_file": str(token)}, retry=True
+    )
+    sessions.status.return_value = {"state": "needs_review"}
+    assert (await c._wechat(state, True))["reason"] == "needs_review"
+    account["authenticated"] = True
+    assert (await c._wechat(state, True))["state"] == "offline"
+    sessions.start.assert_awaited_once()
+    account["connection"] = "online"
+    assert (await c._wechat(state))["state"] == "online"
+    bot["account_id"] = "another"
+    with pytest.raises(c.ApiError):
+        await c._wechat(state, True)
+
+
+def test_quota_reset_uses_last_blocking_window():
+    windows = [
+        {"remaining_fraction": 0, "reset_time": stamp}
+        for stamp in ("2026-10-01", "2026-10-03")
+    ]
+    data = {"fetched_at": "now", "groups": [{"name": "gemini", "buckets": windows}]}
+    for _ in range(2):
+        assert c._quota(data, "gemini", [])["reset_at"] == "2026-10-03"
+        windows.reverse()
+    windows[0].pop("reset_time")
+    assert "reset_at" not in c._quota(data, "gemini", [])
+
+
+def test_configuration_failure_only_blocks_managed_bots(monkeypatch):
+    from astrbot_plugin_astrweave import main
+
+    monkeypatch.setattr(main, "get_assistant", Mock(side_effect=RuntimeError))
+    monkeypatch.setattr(main, "room_for", lambda event: event)
+    event = SimpleNamespace(platform_id="other", session_id="a", stop_event=Mock())
+    handler = main.ManagedConversation()
+    assert not handler.filter(event, {})
+    event.platform_id = "aw_wechat"
+    assert not handler.filter(
+        event, {"platform": [{"id": "aw_wechat", "type": "other"}]}
+    )
+    event.stop_event.assert_not_called()
+    assert not handler.filter(event, {})
+    event.stop_event.assert_called_once()
+
+
+def test_failed_grant_replace_removes_temporary_file(monkeypatch, tmp_path):
+    session = sub.PlanSession(tmp_path)
+    session.persist({"host": "fixture"})
+    monkeypatch.setattr(sub.os, "replace", Mock(side_effect=OSError))
+    with pytest.raises(OSError):
+        session.persist({"host": "other"})
+    assert session.saved() == {"host": "fixture"}
+    assert list(tmp_path.iterdir()) == [session.path]
+
+
+@pytest.mark.asyncio
+async def test_image_response_uses_verified_format(tmp_path, monkeypatch):
+    import base64
+    from io import BytesIO
+    from pathlib import Path
+
+    from astrbot_plugin_astrweave import images
+    from PIL import Image
+
+    monkeypatch.setattr(images, "get_astrbot_temp_path", lambda: tmp_path)
+    with pytest.raises(OSError):
+        await images.write_image(base64.b64encode(b"invalid image"))
+    assert not list(tmp_path.iterdir())
+    stream = BytesIO()
+    Image.new("RGB", (1, 1)).save(stream, format="JPEG")
+    result = Path(await images.write_image(base64.b64encode(stream.getvalue())))
+    assert result.suffix == ".jpeg" and result.read_bytes() == stream.getvalue()

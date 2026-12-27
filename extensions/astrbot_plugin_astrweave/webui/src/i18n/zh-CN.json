@@ -10,7 +10,7 @@
   "disabled": "助手已关闭",
   "confirmOn": "开启助手后，所有已启用规则都会生效。继续开启？",
   "confirmOff": "暂停所有会话的助手回复？已保存的规则会保留。",
-  "saveFailed": "保存失败。请核对输入和连接后重试。",
+  "saveFailed": "保存结果未确认。请先核对当前配置，再决定是否重试。",
   "loadFailed": "无法读取助手配置，请刷新后再试。",
   "cancelConfirm": "停止此任务？已发出的消息不会撤回。",
   "cancelFailed": "未能停止任务，请刷新查看最新状态。",
@@ -57,7 +57,9 @@
     "unavailable": "暂不可用",
     "pending": "等待授权",
     "loading": "读取中",
-    "unknown": "未知"
+    "unknown": "未知",
+    "logged_out": "已退出登录",
+    "needs_review": "微信登录待复核"
   },
   "configure": "助手能力",
   "feature": {
@@ -85,7 +87,8 @@
     "cancelled": "已停止",
     "completed": "已完成",
     "failed": "失败",
-    "uncertain": "发送结果未知"
+    "uncertain": "发送结果未知",
+    "skipped": "未触发回复"
   },
   "cancelJob": "停止",
   "priority": "同一平台上，指定会话优先于 * 通配规则，停用的会话规则也优先。",
@@ -130,9 +133,9 @@
   "noneAvailable": "暂无可用选项",
   "capabilities": "技能和工具留空时禁用。绘图需要模型支持。",
   "drawing": "允许绘图",
-  "memory": "保留会话记忆",
+  "memory": "长期保存会话记忆",
   "quote": "引用原消息回复",
-  "context": "上下文条数 (0–100)",
+  "context": "上下文条数（0–100，设为 0 关闭）",
   "timeout": "超时秒数 (10–900)",
   "clear": "清除记忆",
   "delete": "删除规则",
@@ -140,10 +143,7 @@
   "failedStart": "连接暂不可用，请检查服务状态后重试。",
   "failedLogin": "授权未完成。请核对回调链接或授权码，过期后可重新登录。",
   "modelId": "模型提供商 ID",
-  "useModel": "在会话规则中选择此模型并保存。",
   "usePlatform": "在会话规则中选择此平台，设置回复范围。",
-  "subscription": "登录个人订阅",
-  "pair": "用手机扫码配对",
   "guide": {
     "wechat": "获取二维码后，打开手机微信的「扫一扫」，扫码并在手机上确认。",
     "whatsapp": "在另一台屏幕上显示二维码。在手机 WhatsApp 打开「已关联设备 → 关联设备」，扫描二维码并确认账号。",
@@ -196,7 +196,8 @@
     "keyword": "命中关键词，会直接触发。",
     "aware": "需要模型判断消息是否在问助手。",
     "chat": "由模型判断是否参与群聊。",
-    "no_trigger": "没有命中触发条件。"
+    "no_trigger": "没有命中触发条件。",
+    "stop": "停止指令会中止当前任务。"
   },
   "accountHelp": "已有账号请优先在 AstrBot「机器人」中管理。此处用于连接个人账号和订阅。",
   "authUrl": "复制授权链接并在新标签页打开",
@@ -245,7 +246,7 @@
   "reloadCatalog": "重新获取模型",
   "waitingGoogle": "请保留此页面，完成后会显示下一步。",
   "googleLogin": "优先检查现有授权。如果尚未登录，请按页面提示用个人 Google 账号完成授权。",
-  "relogin": "重新登录 Google",
+  "relogin": "重新登录或更换 Google 账号",
   "failedModel": "模型未配置成功。先刷新检查状态，再选择可用的模型。",
   "quota": {
     "available": "剩余额度",
@@ -283,5 +284,14 @@
   "loginRequired": "等待开始登录",
   "chooseAnother": "切换 Gemini 模型",
   "chosenModel": "已选择的模型",
-  "expiredHint": "授权已过期，请重新登录。"
+  "expiredHint": "授权已过期，请重新登录。",
+  "linkOriginal": "重新关联原账号",
+  "resumeDraft": "有未保存的规则。点这里回到草稿。",
+  "accountChanged": "无法确认当前 WhatsApp 账号，请刷新最近会话并重新选择。",
+  "confirmMove": "移动原规则后，{platform} 的 {chat} 可能改用通配规则自动回复。继续移动？",
+  "tooManyTags": "每组最多 {names} 项，每项须有内容且不超过 {name} 字符。",
+  "tooManyRules": "最多 {rules} 条规则。请编辑现有规则。",
+  "missingCapability": "所选人格、技能或工具已不可用，请重新选择或关闭规则。",
+  "memoryHelp": "关闭长期保存后，仍可能使用最近一小时的临时上下文。设为 0 可停止记录。已有记忆需另行清除。",
+  "wechatReview": "请打开 AstrBot「扩展功能 → WeChat Native 面板」，核对 aw_wechat 的登录状态。按原生插件提示处理后，回到这里刷新。"
 }

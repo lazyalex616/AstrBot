@@ -2,7 +2,6 @@
 
 import asyncio
 import base64
-import mimetypes
 import uuid
 from contextlib import ExitStack
 from pathlib import Path
@@ -20,20 +19,22 @@ async def _image_file(uri):
     return Path(await component.convert_to_file_path())
 
 
-async def image_payload(uri):
-    path = await _image_file(uri)
-    mime = mimetypes.guess_type(path.name)[0] or "image/png"
-    return (
-        f"data:{mime};base64,"
-        + base64.b64encode(await asyncio.to_thread(path.read_bytes)).decode()
-    )
-
-
 async def write_image(encoded):
-    out = Path(get_astrbot_temp_path()) / f"aw-{uuid.uuid4().hex}.png"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    await asyncio.to_thread(out.write_bytes, base64.b64decode(encoded, validate=True))
-    return str(out)
+    from io import BytesIO
+
+    from PIL import Image as PILImage
+
+    def save():
+        raw = base64.b64decode(encoded, validate=True)
+        with PILImage.open(BytesIO(raw), formats=["PNG", "JPEG", "WEBP"]) as image:
+            image.verify()
+            suffix = image.format.lower()
+        out = Path(get_astrbot_temp_path()) / f"aw-{uuid.uuid4().hex}.{suffix}"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(raw)
+        return str(out)
+
+    return await asyncio.to_thread(save)
 
 
 def image_generator(provider):
@@ -42,15 +43,23 @@ def image_generator(provider):
     if callable(native):
         return native
     cfg = getattr(provider, "provider_config", {})
+    client = getattr(provider, "client", None)
     if cfg.get("type") not in {
         "openai_chat_completion",
         "openai_responses",
-    } or not hasattr(provider, "client"):
+    } or not getattr(client, "images", None):
+        return None
+    model = cfg.get("image_model")
+    if (
+        model is None
+        and str(getattr(client, "base_url", "")).rstrip("/")
+        == "https://api.openai.com/v1"
+    ):
+        model = "gpt-image-1"
+    if not isinstance(model, str) or not model.strip():
         return None
 
     async def generate(prompt, image_urls=None):
-        model = cfg.get("image_model") or "gpt-image-1"
-        client = provider.client
         if image_urls:
             with ExitStack() as opened:
                 files = [

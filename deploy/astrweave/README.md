@@ -51,7 +51,7 @@ deploy/astrweave/README.md 和 deploy/astrweave/skills/astrweave/SKILL.md。不�
 
 - 这一步要在候选宿主机运行。在容器内看到 `inside_container=true`，或引擎显示 `unknown_or_remote_context_skipped`，先核实真正的 Docker 所在机器。
 - Windows 下 `ac_idle_sleep_seconds` 和 `ac_idle_hibernate_seconds` 是接通电源后的空闲计时。0 表示该计时不生效，空值表示未能读出。还要核对合盖、计划关机和用户习惯。可通过系统「电源和电池」复核。[Docker Desktop 的自动启动选项](https://docs.docker.com/desktop/settings-and-maintenance/settings/)与用户登录相关，不能据此承诺无人登录时已经恢复服务。
-- 检查宿主机与 Docker 数据所在磁盘、内存、容器引擎、Compose 和端口。预检只看工作目录所在盘、端口能否绑定及部分名称冲突。另查 `docker compose ls`、`docker ps -a`、`docker volume ls` 和 `docker image ls`。不要把完整输出、私网拓扑或凭据贴到公开位置。
+- 检查宿主机与 Docker 数据所在磁盘、内存、容器引擎、Compose 和端口。预检只看工作目录所在盘、端口能否绑定及部分名称冲突。冲突检查若显示 null，表示命令没有成功，需用管理界面确认。另查 `docker compose ls`、`docker ps -a`、`docker volume ls` 和 `docker image ls`。不要把完整输出、私网拓扑或凭据贴到公开位置。
 - 本包已验证的容器目标是 **Linux amd64**，也称 x86-64。Windows 要能运行 Linux 容器。ARM NAS、苹果芯片 Mac、Windows 容器模式均未做等价验证。设备性能有限时，可在另一台兼容机器构建、导出镜像，再传到目标机。不要拿 amd64 包当作 ARM 原生包安装。
 
 列一张简短的候选表，比较「是否常开、能否跑本镜像、可用空间、远程管理、重启能否恢复、是否增加费用、还缺什么」。优先选择能长期运行、易维护、没有额外费用且用户愿意存放聊天数据的机器。家中没有合适设备时再看已有 VPS。只有当前电脑可用时，明确关机或睡眠期间无法回复。没有合格候选就停在选机，别擅自买云主机。
@@ -72,7 +72,7 @@ deploy/astrweave/README.md 和 deploy/astrweave/skills/astrweave/SKILL.md。不�
 2. [手机 WhatsApp 的关联设备入口](https://faq.whatsapp.com/1046791737425017)在 Android 的右上角菜单或 iPhone 的「设置」里。打开「已关联设备 → 关联设备」，本人按手机提示解锁，扫描电脑屏幕上的二维码。只有一台手机时先换到电脑显示二维码。
 3. 等待页面显示「已连接」，再核对手机「已关联设备」里确实出现了新设备。**看到二维码只能证明客户端已进入配对阶段。** 过期先等待页面换码，仍无新码再重试。网络断开先恢复网络。手机主动解除关联后，需要明确重新关联原账号。换账号请新建独立实例，避免混用历史。
 4. 在「会话规则 → 新增规则」点击「从最近会话选择」，由本人核对私聊或群聊。最多显示本机已同步的 20 个会话，不展示正文。如果没有记录，点「获取测试码」，在 5 分钟内用另一个 WhatsApp 账号向已关联的账号或测试群单独发送完整短码。助手过滤自己的消息、历史同步和广播。只匹配第一个有效会话，不会把短码交给模型，也不会自动回复。测试码和登录二维码用途不同。
-5. 记录目标会话，保留草稿或等模型就绪后再选一次。选择最近会话只能证明历史可用，收到有效测试码才验证了新的入站消息。没有第二个账号或合适的测试对象时，明确写「实时收发待验证」。不要用 `*` 替代真实会话。
+5. 在星织助手内切到「连接」时可保留草稿。刷新浏览器或离开整个插件页会丢失草稿。换账号、断线重连后请重新选择会话。选择最近会话只能证明历史可用，收到有效测试码才验证了新的入站消息。没有第二个账号或合适的测试对象时，明确写「实时收发待验证」。不要用 `*` 替代真实会话。
 
 ### 4. 接入自己的 Google AI Pro 订阅
 
@@ -97,7 +97,7 @@ deploy/astrweave/README.md 和 deploy/astrweave/skills/astrweave/SKILL.md。不�
 | 个人 WhatsApp | 手机已关联，后台在线，指定聊天确有新的入站事件 |
 | Google AI Pro 与 Gemini | 本人核对订阅账号，后台选定实际 Pro 模型，模型试用成功 |
 | 自动回复 | 指定对象实际收到且只收到一次，未授权会话无新增规则 |
-| 暂停与恢复 | 右上角助手开关暂停全部星织回复。只停一个群时保留该群的停用规则，防止落入通配规则。其他 AstrBot 插件有各自的开关 |
+| 暂停与恢复 | 右上角助手开关暂停全部星织回复。只停一个群时保留该群的停用规则，防止落入通配规则。停用长期记忆后仍有最多一小时的临时上下文，设置上下文条数为 0 才停止记录。清除已有记忆需要本人在后台操作。其他 AstrBot 插件有各自的开关 |
 
 用户想换风格时，进「人格设定」创建人格，再到「星织助手 → 会话规则」选中它。只改一个聊天时可直接编辑「会话指令」。选择其他 AI 的方法见下方英文说明。
 
@@ -119,8 +119,10 @@ For an existing local image archive, load it and use the same Compose file with 
 ```sh
 docker load -i astrbot-astrweave.tar
 docker run -d --name astrbot-astrweave -p 127.0.0.1:6185:6185 \
-  --restart unless-stopped -v astrweave-data:/AstrBot/data astrbot-astrweave:local
+  --restart unless-stopped --stop-timeout 45 -v astrbot-astrweave_astrweave-data:/AstrBot/data astrbot-astrweave:local
 ```
+
+For an existing installation, inspect its current volume name before changing launch methods. Older standalone installs use `astrweave-data`. Keep the existing volume mounted at `/AstrBot/data` and run only one instance against it.
 
 Open [AstrBot](http://127.0.0.1:6185/) on the Docker host. Check the first-start banner privately in the container logs for the generated dashboard credentials, then change the password. A mounted secret file specified by `ASTRWEAVE_INITIAL_PASSWORD_FILE` can supply the initial password instead. For remote access use a trusted HTTPS reverse proxy or a secure local tunnel. Keep the single exposed port restricted. The local WeChat API listens only on container loopback. Set `ASTRWEAVE_WECHAT=0` to leave the WeChat helper off.
 
@@ -137,7 +139,7 @@ The volume stores chat profiles, readable history and media, provider settings, 
 ## Behavior and limits
 
 - Direct requests include private messages, mentions, replies to the account and configured keywords. An exact rule overrides its platform wildcard. Denied senders stay excluded. The optional aware mode uses two model checks, and proactive mode waits for quiet. Both limit unsolicited turns. More model checks can consume additional quota.
-- Consecutive fragments from a single sender can be combined for 650 ms, up to eight parts. Quoted images take priority. Tool and skill choices also respect active AstrBot capabilities and persona restrictions. Explicit drawing requests can use a compatible provider with drawing enabled, including `/draw a red kite`. An API-based image provider may require its own image model and quota.
+- Consecutive fragments from a single sender can be combined for 650 ms, up to eight parts. Quoted images take priority. Tool and skill choices also respect active AstrBot capabilities and persona restrictions. Explicit drawing requests can use a compatible provider with drawing enabled, including `/draw a red kite`. For third-party compatible APIs, explicitly configure `image_model` before enabling drawing. Check the selected provider’s image quota separately.
 - Optional memory keeps up to 1,000 text entries per room and policy context. The bridge supports selective clearing. Delivery claims expire after 30 days. Recall handling depends on platform events. Stop jobs under **任务**. Cancelling a job cannot undo a tool action or a send already accepted by a network.
 - The desktop client covers chat, groups, attachments, history, search, replies, reactions and local organization. See its [limits](../../clients/whatsapp/README.md#verification-and-limits) before pairing. Real-device interoperability, personal sign-in, quotas and actual delivery require separate testing.
 - This repository contains general-purpose rules and integrations only. It ships without private business workflows, account data or preconfigured chats.
@@ -163,7 +165,7 @@ docker run --rm --network none --tmpfs /AstrBot/data:rw,mode=0700 \
   --entrypoint python astrbot-astrweave:local /opt/astrweave/verify.py
 ```
 
-The fixture runs the plugin loader and ASGI dashboard in process. It verifies authentication, views, settings, conflict detection, routing previews and connector registration, suppressing network listeners and real platform tasks.
+The fixture runs the plugin loader and ASGI dashboard in process. It verifies authentication, views, settings, conflict detection, routing previews, connector registration and plugin reload with provider restoration. It suppresses network listeners and real platform tasks.
 
 ## Components
 

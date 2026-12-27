@@ -18,6 +18,7 @@ const route = useRoute();
 const confirm = inject<(options: { message: string }) => Promise<boolean>>('$confirm')!;
 const draft = ref<Rule>();
 const previous = ref('');
+const revision = ref(0);
 const selected = ref(-1);
 const manual = ref(false);
 const matched = ref<RecentSession>();
@@ -41,7 +42,17 @@ const validation = computed(() => {
   const value = draft.value;
   if (!value) return '';
   if (!value.platform_id?.trim() || !value.session_id?.trim()) return tm('required');
-  if (props.assistant.rules.some((r, i) => i !== selected.value &&
+  const { limits, rules, provider_details, providers, personas } = props.assistant;
+  if (selected.value < 0 && rules.length >= limits.rules) return tm('tooManyRules', limits);
+  if (tags.some(key => value[key].length > limits.names || value[key].some(tag => !tag.trim() || tag.length > limits.name)) ||
+      capabilities.some(key => value[key].length > limits.names)) return tm('tooManyTags', limits);
+  if (value.enabled) {
+    if (value.provider_id && !providers.includes(value.provider_id)) return tm('providerMissing');
+    if (value.drawing && value.provider_id && !provider_details.some(p => p.id === value.provider_id && p.drawing)) return tm('drawingUnavailable');
+    if ((value.persona_id && !personas.includes(value.persona_id)) ||
+        capabilities.some(key => value[key].some(item => !props.assistant[key].includes(item)))) return tm('missingCapability');
+  }
+  if (rules.some((r, i) => i !== selected.value &&
     r.platform_id === value.platform_id.trim() && r.session_id === value.session_id.trim())) return tm('duplicate');
   if (![value.context_limit, value.timeout_seconds].every(Number.isInteger) ||
     value.context_limit < 0 || value.context_limit > 100 ||
@@ -54,13 +65,12 @@ function select(index: number, open = true) {
   manual.value = false;
   matched.value = undefined;
   const original = props.assistant.rules[index];
-  draft.value = original ? JSON.parse(JSON.stringify(original)) : {
-    platform_id: candidates.value[0] || '', session_id: '', enabled: false, mode: 'mention',
-    instructions: '', keywords: [], allow_users: [], deny_users: [], persona_id: '',
+  revision.value = props.assistant.revision;
+  draft.value = JSON.parse(JSON.stringify(original ?? {
+    ...props.assistant.defaults, session_id: '',
+    platform_id: candidates.value.find(id => id === route.query.platform) || candidates.value[0] || '',
     provider_id: props.assistant.providers.find(id => id === route.query.provider) || '',
-    skills: [], tools: [], drawing: false, memory: false, quote: true,
-    context_limit: 20, timeout_seconds: 180,
-  };
+  }));
   previous.value = JSON.stringify(draft.value);
   showEditor.value = open;
   error.value = message.value = '';
@@ -82,23 +92,32 @@ async function choose(index: number) {
   editor.value?.scrollIntoView({ block: 'start' });
 }
 
+function sameTarget(a?: Rule | RecentSession, b?: Rule | RecentSession) {
+  return !!a && !!b && a.platform_id === b.platform_id && a.session_id === b.session_id;
+}
+
+async function stillLinked(session: RecentSession) {
+  try {
+    if (session.lease && (await assistantApi.recent()).lease === session.lease) return true;
+  } catch { /* Fail closed when the selected account cannot be verified. */ }
+  error.value = tm('accountChanged');
+  return false;
+}
+
 async function chooseSession(session: RecentSession) {
   if (props.disabled || session.platform_id !== 'aw_whatsapp' || !session.session_id || session.session_id === '*') return;
-  const index = props.assistant.rules.findIndex(item =>
-    item.platform_id === session.platform_id && item.session_id === session.session_id);
-  if (index >= 0) {
-    if (index !== selected.value && dirty.value && !await confirm({ message: tm('discard') })) return;
-    if (index !== selected.value) select(index);
-  } else {
-    if (selected.value >= 0) {
-      if (dirty.value && !await confirm({ message: tm('discard') })) return;
-      const provider = draft.value?.provider_id;
-      select(-1);
-      if (provider) draft.value!.provider_id = provider;
-    }
-    draft.value!.platform_id = session.platform_id;
-    draft.value!.session_id = session.session_id;
+  const index = props.assistant.rules.findIndex(item => sameTarget(item, session));
+  emit('busy', true);
+  const valid = await stillLinked(session);
+  emit('busy', false);
+  if (!valid) return;
+  if (!sameTarget(draft.value, session) || index !== selected.value) {
+    const replacing = selected.value >= 0 || !!draft.value?.session_id || index >= 0;
+    if (replacing && dirty.value && !await confirm({ message: tm('discard') })) return;
+    if (replacing) select(index);
+    if (index < 0) Object.assign(draft.value!, { platform_id: session.platform_id, session_id: session.session_id });
   }
+  error.value = '';
   manual.value = false;
   matched.value = session;
   await nextTick();
@@ -115,7 +134,8 @@ watch(dirty, value => {
   else window.removeEventListener('beforeunload', protect);
 });
 onBeforeUnmount(() => window.removeEventListener('beforeunload', protect));
-watch(() => [route.query.index, route.query.new], () => {
+watch(() => route.query, query => {
+  if (query.view !== 'rules' || (dirty.value && !query.new && query.index == null)) return;
   const index = Number(route.query.index);
   const pick = Number.isInteger(index) && props.assistant.rules[index];
   const firstExact = props.assistant.rules.findIndex(r => r.session_id !== '*');
@@ -131,19 +151,26 @@ watch(() => [route.query.index, route.query.new], () => {
   });
 }, { immediate: true });
 watch(() => props.assistant, value => {
-  if (saving.value || dirty.value) return;
-  const index = value.rules.findIndex(r =>
-    r.platform_id === draft.value?.platform_id && r.session_id === draft.value?.session_id);
-  select(selected.value < 0 ? -1 : index >= 0 ? index : value.rules.length ? 0 : -1, showEditor.value);
+  if (saving.value) return;
+  if (dirty.value) {
+    if (revision.value !== value.revision) {
+      conflict.value = true;
+      error.value = tm('conflict');
+    }
+    return;
+  }
+  const index = value.rules.findIndex(r => sameTarget(r, draft.value));
+  select(selected.value < 0 ? -1 : index, showEditor.value);
 });
 
 async function submit(action: 'save' | 'delete' | 'clear') {
   const value = draft.value;
   if (!value || saving.value || props.disabled) return;
   if (action === 'save' && (validation.value || conflict.value || !dirty.value)) return;
-  if (action !== 'save' && selected.value < 0) return;
-  if (action === 'clear' && dirty.value) return;
+  if (action !== 'save' && (selected.value < 0 || dirty.value)) return;
   const original = props.assistant.rules[selected.value];
+  if (action === 'save' && original && !sameTarget(original, value) &&
+      !await confirm({ message: tm('confirmMove', { platform: original.platform_id, chat: original.session_id }) })) return;
   if (action === 'save' && value.enabled && value.session_id.trim() === '*' &&
     (!original?.enabled || original.session_id !== '*' || original.platform_id !== value.platform_id.trim()) &&
     !await confirm({ message: tm('confirmWildcard', { platform: value.platform_id.trim() }) })) return;
@@ -158,10 +185,11 @@ async function submit(action: 'save' | 'delete' | 'clear') {
   error.value = message.value = '';
   try {
     if (action === 'clear') {
-      await assistantApi.clear(value);
+      await assistantApi.clear(value, revision.value);
       message.value = tm('cleared');
       return;
     }
+    if (action === 'save' && matched.value && sameTarget(matched.value, value) && !await stillLinked(matched.value)) return;
     const rules = [...props.assistant.rules];
     let index = selected.value;
     if (action === 'delete') {
@@ -171,7 +199,7 @@ async function submit(action: 'save' | 'delete' | 'clear') {
       if (index < 0) index = rules.length;
       rules[index] = { ...value, platform_id: value.platform_id.trim(), session_id: value.session_id.trim() };
     }
-    const saved = await assistantApi.save({ ...props.assistant, rules });
+    const saved = await assistantApi.save({ ...props.assistant, revision: revision.value, rules });
     emit('saved', saved);
     await nextTick();
     select(index, action !== 'delete' || index < 0);
@@ -185,10 +213,10 @@ async function submit(action: 'save' | 'delete' | 'clear') {
   }
 }
 
-async function reload() {
+async function reload(refresh = true) {
   if (dirty.value && !await confirm({ message: tm('discard') })) return;
   select(selected.value);
-  emit('refresh');
+  if (refresh) emit('refresh');
 }
 </script>
 
@@ -197,7 +225,7 @@ async function reload() {
     <section ref="list" class="aw-panel aw-list" tabindex="-1">
       <div class="aw-line">
         <h2>{{ tm('tabs.rules') }}</h2>
-        <v-btn :aria-label="tm('addRule')" color="primary" variant="tonal" rounded="pill"
+        <v-btn :aria-label="tm('addRule')" color="primary" variant="tonal"
           :disabled="disabled" @click="choose(-1)"><Plus :size="18" />{{ tm('create') }}</v-btn>
       </div>
       <p class="my-3">{{ tm('priority') }}</p>
@@ -215,95 +243,93 @@ async function reload() {
       </button>
     </section>
     <section v-if="draft" ref="editor" class="aw-panel aw-form" tabindex="-1">
-      <v-btn class="aw-back" variant="text" rounded="pill" :disabled="disabled"
+      <v-btn class="aw-back" variant="text" :disabled="disabled"
         @click="showEditor = false; $nextTick(() => list?.focus())">
         <ArrowLeft :size="18" class="mr-2" />{{ tm('tabs.rules') }}
       </v-btn>
       <div class="aw-line">
         <h2>{{ tm(selected < 0 ? 'addRule' : 'editRule') }}</h2>
-        <v-switch v-model="draft.enabled" :disabled="disabled" hide-details color="primary" inset density="compact"
+        <v-switch v-model="draft.enabled" :disabled="disabled" inset density="compact"
           :label="tm('useRule')" />
       </div>
       <p v-if="!assistant.enabled">{{ tm('pausedHint') }}</p>
       <p v-if="dirty" class="mt-1">{{ tm('saveBeforeLeaving') }}</p>
-      <RecentSessions v-if="selected < 0 || draft.platform_id === 'aw_whatsapp'" :draft="draft"
+      <RecentSessions v-if="route.query.view === 'rules' && (selected < 0 || draft.platform_id === 'aw_whatsapp')" :draft="draft"
         :rules="assistant.rules" :disabled="disabled" @choose="chooseSession" />
       <div class="aw-target">
         <p v-if="draft.session_id === '*'" class="aw-warning">{{ tm('wildcardScope') }}</p>
         <strong v-else-if="draft.session_id">{{ draft.platform_id }} · {{ draft.session_id }}</strong>
-        <v-btn variant="text" rounded="pill" size="small" :disabled="disabled" @click="manual = !manual">
+        <v-btn variant="text" size="small" :disabled="disabled" @click="manual = !manual">
           {{ tm(manual ? 'hideManual' : 'manual') }}
         </v-btn>
       </div>
       <v-form :disabled="disabled" @submit.prevent>
         <div v-if="manual" class="aw-fields">
           <v-combobox v-model="draft.platform_id" :items="candidates" :label="tm('platform_id')"
-            :return-object="false" hide-details variant="outlined" maxlength="512" />
-          <v-text-field v-model.trim="draft.session_id" :label="tm('session_id')" maxlength="512"
-            :placeholder="tm('sessionHint')" persistent-placeholder hide-details variant="outlined" />
+            :return-object="false" :maxlength="assistant.limits.name" />
+          <v-text-field v-model.trim="draft.session_id" :label="tm('session_id')" :maxlength="assistant.limits.name"
+            :placeholder="tm('sessionHint')" persistent-placeholder />
         </div>
         <h3>{{ tm('trigger') }}</h3>
-        <v-radio-group v-model="draft.mode" inline color="primary" hide-details>
+        <v-radio-group v-model="draft.mode" inline>
           <v-radio v-for="mode in modes" :key="mode" :value="mode" :label="tm(`mode.${mode}`)" />
         </v-radio-group>
         <p>{{ tm(`explain.${draft.mode}`) }}</p>
         <div class="aw-fields">
           <v-combobox v-for="field in tags" :key="field" v-model="draft[field]" :label="tm(field)"
             :class="{ 'aw-wide': field === 'keywords' }" :delimiters="[',', '，']" multiple chips closable-chips
-            hide-details variant="outlined" hide-no-data :return-object="false" :menu-icon="''" />
+            hide-no-data :return-object="false" :menu-icon="''" />
         </div>
         <p>{{ tm('tagHelp') }}</p>
         <h3 class="abilities">{{ tm('intelligence') }}</h3>
         <div class="aw-fields">
           <v-select v-for="key in sources" :key="key"
-            v-model="draft[key]" :label="tm(key)" hide-details variant="outlined"
+            v-model="draft[key]" :label="tm(key)"
             :items="[{ value: '', title: tm('default') }, ...(key === 'provider_id' ? assistant.providers : assistant.personas)
               .map(id => ({ title: id, value: id }))]" />
           <v-select v-for="field in capabilities" :key="field" v-model="draft[field]" :label="tm(field)"
             :items="assistant[field]" :no-data-text="tm('noneAvailable')" multiple chips closable-chips
-            variant="outlined" hide-details />
+            />
         </div>
         <p>{{ tm('capabilities') }}</p>
-        <p v-if="draft.provider_id && !assistant.providers.includes(draft.provider_id)" class="text-error">
-          {{ tm('providerMissing') }}
-        </p>
-        <p v-else-if="draft.drawing && draft.provider_id && !assistant.provider_details.some(p => p.id === draft?.provider_id && p.drawing)"
-          class="text-error">{{ tm('drawingUnavailable') }}</p>
+        <p v-if="draft.provider_id && !assistant.providers.includes(draft.provider_id)" class="text-error">{{ tm('providerMissing') }}</p>
         <h3 class="instructions">{{ tm('feature.persona') }}</h3>
         <p>{{ tm('tuneHelp') }}</p>
-        <v-textarea v-model="draft.instructions" :label="tm('instructions')" maxlength="12000" counter="12000"
+        <v-textarea v-model="draft.instructions" :label="tm('instructions')" :maxlength="assistant.limits.instructions" :counter="assistant.limits.instructions"
           rows="4" auto-grow variant="outlined" class="mt-4" />
         <v-switch v-for="field in flags" :key="field" v-model="draft[field]" :label="tm(field)"
-          density="comfortable" color="primary" inset hide-details />
+          density="comfortable" inset />
+        <p>{{ tm('memoryHelp') }}</p>
         <div class="aw-fields">
           <v-text-field v-model.number="draft.context_limit" type="number" min="0" max="100"
-            :label="tm('context')" variant="outlined" hide-details />
+            :label="tm('context')" />
           <v-text-field v-model.number="draft.timeout_seconds" type="number" min="10" max="900"
-            :label="tm('timeout')" variant="outlined" hide-details />
+            :label="tm('timeout')" />
         </div>
       </v-form>
-      <RuleTrial :key="selected" :private-chat="matched?.private" class="testing" :rule="draft" :disabled="disabled" :invalid="!!validation"
+      <RuleTrial :key="JSON.stringify([draft.platform_id, draft.session_id])"
+        :private-chat="sameTarget(matched, draft) ? matched?.private : draft.platform_id === 'aw_whatsapp' && /@(s\.whatsapp\.net|lid)$/.test(draft.session_id)" class="testing" :rule="draft" :disabled="disabled" :invalid="!!validation"
         :model-available="assistant.providers.includes(draft.provider_id)" @busy="emit('busy', $event)" />
       <div v-if="selected >= 0" class="aw-actions">
-        <v-btn color="error" variant="text" rounded="pill" :disabled="disabled || dirty" @click="submit('clear')">
+        <v-btn color="error" variant="text" :disabled="disabled || dirty" @click="submit('clear')">
           {{ tm('clear') }}
         </v-btn>
-        <v-btn color="error" variant="text" rounded="pill" :disabled="disabled" @click="submit('delete')">
+        <v-btn color="error" variant="text" :disabled="disabled || dirty" @click="submit('delete')">
           {{ tm('delete') }}
         </v-btn>
       </div>
       <div class="aw-save">
         <div v-if="error" role="alert" class="text-error">
           {{ error }}
-          <v-btn v-if="conflict" variant="text" @click="reload">{{ tm('refresh') }}</v-btn>
+          <v-btn v-if="conflict" variant="text" @click="reload()">{{ tm('refresh') }}</v-btn>
         </div>
         <p v-else-if="dirty && validation" role="alert" class="text-error">{{ validation }}</p>
         <p v-else-if="!dirty && message" role="status" class="text-success">{{ message }}</p>
         <div class="aw-actions">
-          <v-btn variant="text" rounded="pill" :disabled="disabled || !dirty" @click="select(selected)">
+          <v-btn variant="text" :disabled="disabled || !dirty" @click="reload(false)">
             {{ tm('reset') }}
           </v-btn>
-          <v-btn color="primary" rounded="pill" variant="flat" :loading="saving"
+          <v-btn color="primary" variant="flat" :loading="saving"
             :disabled="disabled || !dirty || !!validation || conflict" @click="submit('save')">
             <Check :size="18" class="mr-2" />{{ tm('save') }}
           </v-btn>

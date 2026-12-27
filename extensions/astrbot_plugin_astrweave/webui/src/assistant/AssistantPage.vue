@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { computed, inject, onBeforeUnmount, ref, watch } from 'vue';
-import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute } from 'vue-router';
+import { onBeforeRouteUpdate, useRoute } from 'vue-router';
 import { Activity, ArrowRight, Boxes, Cable, ChevronRight, LayoutGrid, Plus,
   RefreshCw, SlidersHorizontal, Sparkles, FlaskConical, MessageSquareText, Wrench } from '@lucide/vue';
 import { locale, tm } from '../i18n';
-import { assistantApi, channels, connectionLabel, type Assistant, type Connections, type Job } from './api';
+import { assistantApi, channels, connectionLabel, onVisibility, type Assistant, type Connections, type Job } from './api';
 import RuleEditor from './RuleEditor.vue';
 import ConnectPane from './ConnectPane.vue';
 import ChannelIcon from './ChannelIcon.vue';
@@ -36,21 +36,16 @@ const dirty = ref(false);
 const alert = ref('');
 const cancelling = ref('');
 const next = computed(() => {
-  if (!assistant.value) return null;
-  if (!assistant.value.platforms.length) return 'platform';
+  if (!assistant.value || loading.value || failed.value) return null;
+  if (!assistant.value.platforms.some(id => !['aw_whatsapp', 'aw_wechat'].includes(id) ||
+      connections.value[id === 'aw_whatsapp' ? 'whatsapp' : 'wechat']?.state === 'online')) return 'platform';
   if (!assistant.value.providers.length) return 'model';
   if (!assistant.value.rules.some(rule => rule.session_id !== '*' || rule.enabled)) return 'create';
   if (!assistant.value.enabled) return 'paused';
   return assistant.value.rules.some(rule => rule.enabled) ? 'active' : 'inactive';
 });
-const nextPath = computed(() => {
-  switch (next.value) {
-    case 'platform': return '/assistant?view=connect';
-    case 'model': return '/assistant?view=models';
-    case 'create': return '/assistant?view=rules&new=1';
-    default: return '/assistant?view=rules';
-  }
-});
+const nextPath = computed(() => '/assistant?view=' + (next.value === 'platform' ? 'connect' :
+  next.value === 'model' ? 'models' : next.value === 'create' ? 'rules&new=1' : 'rules'));
 
 let generation = 0;
 let jobsTimer: number | undefined;
@@ -59,35 +54,50 @@ async function refresh() {
   window.clearTimeout(jobsTimer);
   loading.value = true;
   alert.value = '';
-  const work: Promise<unknown>[] = [
-    assistantApi.get().then(data => {
-      if (current !== generation) return;
-      assistant.value = data;
-      failed.value = false;
-    }).catch(() => { if (current === generation) failed.value = true; }),
-  ];
+  const config = assistantApi.get().then(data => {
+    if (current !== generation) return;
+    assistant.value = data;
+    failed.value = false;
+  }).catch(() => { if (current === generation) failed.value = true; });
   if (view.value === 'home') {
-    work.push(assistantApi.status().then(data => {
+    try {
+      const data = await assistantApi.status();
       if (current !== generation) return;
-      const safe: Connections = {};
-      for (const kind of channels) {
-        if (data[kind]) safe[kind] = { state: data[kind]!.state, stage: data[kind]!.stage };
-      }
-      connections.value = safe;
+      connections.value = data;
       connectionFailed.value = false;
-    }).catch(() => {
+    } catch {
       if (current !== generation) return;
       connections.value = {};
       connectionFailed.value = true;
-    }));
+    }
   }
-  await Promise.all(work);
+  await config;
   if (current !== generation) return;
   loading.value = false;
-  if (view.value === 'jobs' && !failed.value && assistant.value?.jobs.some(j => j.state === 'running')) {
-    jobsTimer = window.setTimeout(refresh, 5000);
-  }
+  scheduleJobs();
 }
+
+function scheduleJobs() {
+  window.clearTimeout(jobsTimer);
+  if (view.value !== 'jobs' || document.hidden || !assistant.value) return;
+  const current = generation;
+  jobsTimer = window.setTimeout(async () => {
+    try {
+      const { jobs } = await assistantApi.jobs();
+      if (current === generation && assistant.value) {
+        assistant.value.jobs = jobs;
+        if (alert.value === tm('loadFailed')) alert.value = '';
+      }
+    } catch {
+      if (current === generation) alert.value = tm('loadFailed');
+    }
+    if (current === generation) scheduleJobs();
+  }, assistant.value.jobs.some(job => job.state === 'running') ? 3000 : 10000);
+}
+onVisibility(visible => {
+  if (visible && ['jobs', 'home'].includes(view.value)) void refresh();
+  else window.clearTimeout(jobsTimer);
+});
 
 async function toggleAssistant() {
   if (!assistant.value || publishing.value || loading.value || dirty.value) return;
@@ -97,6 +107,7 @@ async function toggleAssistant() {
   try {
     assistant.value = await assistantApi.save({ ...assistant.value, enabled: !assistant.value.enabled });
   } catch {
+    await refresh();
     alert.value = tm('saveFailed');
   } finally {
     publishing.value = false;
@@ -106,25 +117,26 @@ async function toggleAssistant() {
 async function cancel(job: Job) {
   if (cancelling.value || !await confirm({ message: tm('cancelConfirm') })) return;
   cancelling.value = job.id;
+  generation++;
   window.clearTimeout(jobsTimer);
   try {
     await assistantApi.cancel(job.id);
-    await refresh();
+    if (assistant.value) assistant.value.jobs = (await assistantApi.jobs()).jobs;
   } catch {
     alert.value = tm('cancelFailed');
   } finally {
     cancelling.value = '';
+    scheduleJobs();
   }
 }
 
-function guard() {
+onBeforeRouteUpdate(to => {
   if (publishing.value || cancelling.value) return false;
-  return !dirty.value || confirm({ message: tm('discard') });
-}
-onBeforeRouteLeave(guard);
-onBeforeRouteUpdate(guard);
+  if (dirty.value && to.query.view === 'rules' && (to.query.new || to.query.index != null)) {
+    return confirm({ message: tm('discard') });
+  }
+});
 watch(view, () => {
-  dirty.value = false;
   window.scrollTo(0, 0);
   void refresh();
 }, { immediate: true });
@@ -146,8 +158,8 @@ onBeforeUnmount(() => {
         </v-btn>
         <v-switch v-if="assistant" :model-value="assistant.enabled" :loading="publishing"
           :disabled="loading || failed || dirty || publishing || !!cancelling"
-          :label="tm(assistant.enabled ? 'enabled' : 'disabled')" color="primary" inset
-          hide-details density="compact" @update:model-value="toggleAssistant" />
+          :label="tm(assistant.enabled ? 'enabled' : 'disabled')" inset
+          density="compact" @update:model-value="toggleAssistant" />
       </div>
     </header>
     <nav class="aw-tabs" :aria-label="tm('title')">
@@ -156,6 +168,9 @@ onBeforeUnmount(() => {
         <component :is="tab.icon" :size="18" />{{ tm(`tabs.${tab.key}`) }}
       </RouterLink>
     </nav>
+    <v-alert v-if="dirty && view !== 'rules'" variant="tonal" type="info" class="mb-4">
+      <RouterLink to="/assistant?view=rules">{{ tm('resumeDraft') }}</RouterLink>
+    </v-alert>
     <v-alert v-if="alert || failed" variant="tonal" type="error" class="mb-4" role="alert">
       {{ alert || tm('loadFailed') }}
       <v-btn v-if="!dirty" variant="text" :loading="loading" @click="refresh">{{ tm('refresh') }}</v-btn>
@@ -172,13 +187,13 @@ onBeforeUnmount(() => {
           <template v-if="next">
             <h2>{{ tm(`next.${next}`) }}</h2>
             <p>{{ tm(`hint.${next}`) }}</p>
-            <v-btn :to="nextPath" rounded="pill" color="primary" height="44" variant="flat">
+            <v-btn :to="nextPath" color="primary" height="44" variant="flat">
               {{ tm(`action.${next}`) }}<ArrowRight :size="18" class="ml-2" />
             </v-btn>
           </template>
           <template v-else-if="failed">
             <h2>{{ tm("title") }}</h2>
-            <v-btn variant="tonal" rounded="pill" @click="refresh">{{ tm("refresh") }}</v-btn>
+            <v-btn variant="tonal" @click="refresh">{{ tm("refresh") }}</v-btn>
           </template>
         </section>
         <section class="aw-panel aw-accounts">
@@ -208,7 +223,7 @@ onBeforeUnmount(() => {
       <section v-if="assistant" class="aw-section">
         <div class="aw-line">
           <h2>{{ tm('tabs.rules') }}</h2>
-          <v-btn rounded="pill" variant="text" color="primary" to="/assistant?view=rules&new=1">
+          <v-btn variant="text" color="primary" to="/assistant?view=rules&new=1">
             <Plus :size="18" class="mr-1" />{{ tm('addRule') }}
           </v-btn>
         </div>
@@ -226,7 +241,7 @@ onBeforeUnmount(() => {
       <aside class="aw-panel">
         <h2>{{ tm('modelSetup') }}</h2>
         <p class="mt-3">{{ tm('providerGuide') }}</p>
-        <v-btn to="/assistant?view=connect&kind=gemini" class="mt-4" rounded="pill" variant="tonal" color="primary">
+        <v-btn to="/assistant?view=connect&kind=gemini" class="mt-4" variant="tonal" color="primary">
           {{ tm('subscriptions') }}
         </v-btn>
       </aside>
@@ -239,7 +254,7 @@ onBeforeUnmount(() => {
             <strong>{{ provider.id }}</strong>
             <p>{{ [provider.type, provider.model, provider.drawing ? tm('feature.drawing') : ''].filter(Boolean).join(' · ') }}</p>
           </div>
-          <v-btn class="ml-auto" rounded="pill" variant="tonal" color="primary"
+          <v-btn class="ml-auto" variant="tonal" color="primary"
             :to="{ path: '/assistant', query: { view: 'rules', new: '1', provider: provider.id } }">
             {{ tm('useProvider') }}
           </v-btn>
@@ -247,9 +262,9 @@ onBeforeUnmount(() => {
         <p class="mt-3">{{ tm('agentHelp') }}</p>
       </div>
     </section>
-    <RuleEditor v-else-if="view === 'rules' && assistant" :assistant="assistant" :disabled="loading || failed || publishing"
+    <RuleEditor v-if="assistant && (view === 'rules' || dirty)" v-show="view === 'rules'" :assistant="assistant" :disabled="loading || failed || publishing"
       @saved="assistant = $event" @dirty="dirty = $event" @busy="publishing = $event" @refresh="refresh" />
-    <section v-else-if="view === 'jobs' && assistant" class="aw-panel">
+    <section v-if="view === 'jobs' && assistant" class="aw-panel">
       <h2>{{ tm('history') }}</h2>
       <p v-if="!assistant.jobs.length" class="mt-3">{{ tm('emptyJobs') }}</p>
       <div v-for="job in assistant.jobs" :key="job.id" class="aw-row aw-job">
@@ -258,8 +273,8 @@ onBeforeUnmount(() => {
           <p>{{ new Date(job.started_at * 1000).toLocaleString(locale) }}</p>
         </div>
         <small>{{ tm(`job.${job.state}`) }}</small>
-        <v-btn v-if="job.state === 'running'" rounded="pill" variant="tonal" color="error"
-          :loading="cancelling === job.id" :disabled="!!cancelling" @click="cancel(job)">{{ tm('cancelJob') }}</v-btn>
+        <v-btn v-if="job.state === 'running'" variant="tonal" color="error"
+          :loading="cancelling === job.id" :disabled="loading || publishing || !!cancelling" @click="cancel(job)">{{ tm('cancelJob') }}</v-btn>
       </div>
     </section>
   </div>

@@ -98,6 +98,10 @@ def request(method, path, data=None):
             follow_redirects=False,
             trust_env=False,
         )
+        if response.status_code == 409 and path == PROVIDERS:
+            raise SystemExit(
+                "Provider conflict. Check existing providers before retrying."
+            )
         if response.status_code == 409:
             raise SystemExit(
                 "Conflict. Read the new revision and reconcile changes before retrying."
@@ -153,7 +157,10 @@ def _draft(command, body):
             if (
                 not isinstance(body.get("enabled"), bool)
                 or not isinstance(body.get("rules"), list)
-                or not all(map(_target, body["rules"]))
+                or not all(
+                    _target(r) and isinstance(r.get("enabled"), bool)
+                    for r in body["rules"]
+                )
             ):
                 raise SystemExit("Provide enabled and a list of rules from show.")
             return {k: body[k] for k in ("revision", "enabled", "rules")}
@@ -168,7 +175,7 @@ def _draft(command, body):
             )
     else:
         flags = {"mentioned", "private", "quoted"}
-        allowed = {"rule", "text"}
+        allowed = {"rule", "text", "private"}
         if command == "preview":
             allowed |= flags | {"sender_id"}
         if (
@@ -242,12 +249,12 @@ def _inspect(*args):
         )
         return result.stdout.decode("utf-8", errors="replace").strip()
     except (OSError, subprocess.SubprocessError):
-        return ""
+        return None
 
 
 def _sleep_timeout(setting):
     output = _inspect("powercfg.exe", "/query", "SCHEME_CURRENT", "SUB_SLEEP", setting)
-    values = re.findall(r"0[xX]([0-9A-Fa-f]{8})\s*$", output, re.MULTILINE)
+    values = re.findall(r"0[xX]([0-9A-Fa-f]{8})\s*$", output or "", re.MULTILINE)
     if len(values) < 2:
         return None
     return int(values[-2], 16)
@@ -264,7 +271,7 @@ def _docker_details():
             "--format",
             '{{(index .Endpoints "docker").Host}}',
         )
-    if not (
+    if not host or not (
         host.startswith("unix:///") or host.lower().startswith("npipe:////./pipe/")
     ):
         return {"status": "unknown_or_remote_context_skipped"}
@@ -272,29 +279,20 @@ def _docker_details():
     if not details:
         return {"status": "unavailable_or_permission_denied"}
     supported = details.lower() in {"linux/x86_64", "linux/amd64"}
-    images = _inspect(
-        "docker",
-        "image",
-        "ls",
-        "--filter",
-        "reference=astrbot-astrweave:local",
-        "--format",
-        "{{.ID}}",
-    )
-    instances = _inspect(
-        "docker", "ps", "-a", "--filter", "name=astrbot", "--format", "{{.ID}}"
-    )
-    volumes = _inspect(
-        "docker", "volume", "ls", "--filter", "name=astrweave", "--format", "{{.Name}}"
-    )
+    conflicts = {}
+    for key, command, match in (
+        ("image_tag_detected", ["image", "ls"], "reference=astrbot-astrweave:local"),
+        ("astrbot_named_containers_detected", ["ps", "-a"], "name=astrbot"),
+        ("bundle_volume_detected", ["volume", "ls"], "name=astrweave"),
+    ):
+        value = _inspect("docker", *command, "--filter", match, "--quiet")
+        conflicts[key] = None if value is None else bool(value)
     return {
         "status": "linux_amd64"
         if supported
         else "check_architecture_or_container_mode",
         "engine": details if re.fullmatch(r"[a-zA-Z0-9_/.-]+", details) else "unknown",
-        "image_tag_detected": bool(images),
-        "astrbot_named_containers_detected": bool(instances),
-        "bundle_volume_detected": bool(volumes),
+        **conflicts,
     }
 
 
@@ -375,7 +373,9 @@ def main():
         raise SystemExit(
             "Install httpx to use the assistant API, or run aw inside the bundle."
         )
-    elif args.cmd in {"doctor", "show", "jobs"}:
+    elif args.cmd == "jobs":
+        out = request("GET", ROOT + "/jobs")["jobs"]
+    elif args.cmd in {"doctor", "show"}:
         out = request("GET", ROOT)
         if (
             not {"revision", "enabled", "platforms", "providers", "jobs", "rules"}
@@ -387,8 +387,7 @@ def main():
         if args.cmd == "doctor":
             out = {k: out[k] for k in ("revision", "enabled", "platforms", "providers")}
             out["connected"] = True
-        elif args.cmd == "jobs":
-            out = out["jobs"]
+            out["verified"] = "dashboard_api_only"
     elif args.cmd == "cancel":
         if not args.job_id.replace("-", "").isalnum():
             raise SystemExit("Invalid job ID")

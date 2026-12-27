@@ -19,7 +19,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 import httpx
 import jwt
 
-from astrbot.core.provider.register import register_provider_adapter
+from astrbot.core.provider import register as registry
 from astrbot.core.provider.sources.openai_responses_source import (
     ProviderOpenAIResponses,
 )
@@ -32,10 +32,31 @@ DYNAMIC = "dynamic_agent_client"
 SCOPES = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
 
 
+PROVIDER = "astrweave_chatgpt"
+GRANTS = {"resource.invoke", "chatgpt.tokens.use.direct"}
+
+
+def save_private(path, record):
+    folder = path.parent
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = tempfile.NamedTemporaryFile(
+        dir=folder, mode="w", encoding="utf-8", delete=False
+    )
+    try:
+        with tmp:
+            json.dump(record, tmp)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+
+
 class PlanSession:
     def __init__(self, directory=None):
         self.directory = directory
         self.pending = None
+        self.needs_login = False
         self.lock = asyncio.Lock()
 
     @property
@@ -50,15 +71,17 @@ class PlanSession:
             return {}
 
     def persist(self, record):
-        folder = self.path.parent
-        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            dir=folder, mode="w", encoding="utf-8", delete=False
-        ) as f:
-            json.dump(record, f)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(f.name, self.path)
+        save_private(self.path, record)
+        self.needs_login = False
+
+    def pending_for(self, owner):
+        if self.pending and self.pending[1] <= time.monotonic():
+            self.pending = None
+        if self.pending and self.pending[0] == owner:
+            return {
+                "state": "pending",
+                "url": ISSUER + "/api/accounts/authorize?" + urlencode(self.pending[2]),
+            }
 
     def start(self, owner):
         record = self.saved()
@@ -87,27 +110,26 @@ class PlanSession:
         if client == DYNAMIC:
             params["agent_name_hint"] = "AstrWeave"
         self.pending = (owner, time.monotonic() + 600, params, verifier)
-        return {
-            "state": "pending",
-            "url": ISSUER + "/api/accounts/authorize?" + urlencode(params),
-        }
+        return self.pending_for(owner)
 
     async def exchange(self, data):
         async with httpx.AsyncClient(timeout=30, follow_redirects=False) as http:
             result = await http.post(ISSUER + "/api/accounts/oauth/token", data=data)
+            if data.get("grant_type") == "refresh_token" and result.status_code in {
+                400,
+                401,
+                403,
+            }:
+                self.needs_login = True
             result.raise_for_status()
             token = result.json()
         if not token.get("access_token") or int(token.get("expires_in", 0)) < 1:
             raise ValueError("No valid access token")
         return token
 
-    async def complete(self, owner, value):
+    async def complete(self, owner, value, *, prepare=None):
         async with self.lock:
-            if (
-                not self.pending
-                or self.pending[0] != owner
-                or self.pending[1] < time.monotonic()
-            ):
+            if not self.pending_for(owner):
                 raise ValueError("Sign-in expired")
             _, _, params, verifier = self.pending
             u = urlsplit(value)
@@ -160,11 +182,13 @@ class PlanSession:
             ):
                 raise ValueError("Identity mismatch")
             grants = set((token.get("scope") or "").split())
-            if not {
-                "resource.invoke",
-                "chatgpt.tokens.use.direct",
-            } <= grants or not token.get("refresh_token"):
+            if not GRANTS <= grants or not token.get("refresh_token"):
                 raise ValueError("Plan permission required")
+            model = (
+                await prepare(await self.models(token["access_token"]))
+                if prepare
+                else None
+            )
             self.persist(
                 {
                     "host": params["ext_agent_host_id"],
@@ -176,6 +200,8 @@ class PlanSession:
                     "expires": time.time() + int(token["expires_in"]),
                 }
             )
+
+            return model
 
     async def access(self):
         async with self.lock:
@@ -191,10 +217,8 @@ class PlanSession:
                         "resource": RESOURCE,
                     }
                 )
-                if (
-                    "scope" in data
-                    and "chatgpt.tokens.use.direct" not in data["scope"].split()
-                ):
+                if "scope" in data and not GRANTS <= set(data["scope"].split()):
+                    self.needs_login = True
                     raise ValueError("Plan permission expired")
                 for field in ("access_token", "refresh_token", "id_token"):
                     if data.get(field):
@@ -203,30 +227,69 @@ class PlanSession:
                 self.persist(item)
             return item["access_token"]
 
-    async def models(self):
+    async def models(self, access_token=None):
         async with httpx.AsyncClient(timeout=20) as http:
             result = await http.get(
                 RESOURCE + "/models",
-                headers={"Authorization": "Bearer " + await self.access()},
+                headers={
+                    "Authorization": "Bearer " + (access_token or await self.access())
+                },
             )
             result.raise_for_status()
             return [
                 v["slug"]
                 for v in result.json()["models"]
                 if v.get("visibility") == "list"
+                and isinstance(v.get("slug"), str)
+                and v["slug"].strip()
             ]
 
 
 plan = PlanSession()
 
 
-@register_provider_adapter("astrweave_chatgpt", "ChatGPT plan (Responses)")
+async def attach(manager):
+    """Restore only instances detached during a plugin reload."""
+    meta = registry.provider_cls_map.get(PROVIDER)
+    if not meta or meta.cls_type is not ChatGPTPlan:
+        registry.register_provider_adapter(PROVIDER, "ChatGPT plan (Responses)")(
+            ChatGPTPlan
+        )
+    restore = getattr(manager, "_astrweave_restore", set())
+    if restore:
+        async with manager.reload_lock:
+            for cfg in manager.providers_config:
+                if (
+                    cfg.get("id") in restore
+                    and cfg.get("type") == PROVIDER
+                    and cfg.get("enable")
+                    and cfg["id"] not in manager.inst_map
+                ):
+                    await manager.load_provider(cfg)
+            restore.clear()
+
+
+async def detach(manager):
+    plan.pending = None
+    meta = registry.provider_cls_map.get(PROVIDER)
+    if not meta or meta.cls_type is not ChatGPTPlan:
+        return
+    async with manager.reload_lock:
+        restore = manager._astrweave_restore = set()
+        for key, instance in list(manager.inst_map.items()):
+            if isinstance(instance, ChatGPTPlan):
+                restore.add(key)
+                await manager.terminate_provider(key)
+        del registry.provider_cls_map[PROVIDER]
+        registry.provider_registry.remove(meta)
+
+
 class ChatGPTPlan(ProviderOpenAIResponses):
     def __init__(self, provider_config, provider_settings):
         # Allow no custom proxy, model-specific URLs or headers to see the grant.
         clean = {
             k: provider_config[k]
-            for k in ("id", "type", "model", "enable", "provider_type")
+            for k in ("id", "type", "model", "enable", "provider_type", "modalities")
             if k in provider_config
         }
         super().__init__(
@@ -257,12 +320,12 @@ class ChatGPTPlan(ProviderOpenAIResponses):
 
     async def generate_image(self, prompt, image_urls=None):
         """Use the plan's built-in Responses tool. Never fall back to a paid endpoint."""
-        from .images import image_payload, write_image
+        from .images import write_image
 
         prompt_parts = [{"type": "input_text", "text": prompt}]
         for uri in (image_urls or [])[:8]:
             prompt_parts.append(
-                {"type": "input_image", "image_url": await image_payload(uri)}
+                {"type": "input_image", "image_url": await self.encode_image_bs64(uri)}
             )
         stream = await self.client.responses.create(
             model=self.get_model(),

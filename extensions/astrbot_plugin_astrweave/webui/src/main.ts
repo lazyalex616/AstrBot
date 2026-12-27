@@ -16,13 +16,14 @@ async function start() {
     history: createMemoryHistory(),
     routes: [{ path: '/assistant', component: AssistantPage }],
   });
+  const field = { rounded: 'lg', variant: 'outlined', hideDetails: true };
+  const choice = { color: 'primary', hideDetails: true };
   const vuetify = createVuetify({
     icons: { defaultSet: 'mdi', aliases, sets: { mdi } },
     defaults: {
-      VTextField: { rounded: 'lg' },
-      VSelect: { rounded: 'lg' },
-      VCombobox: { rounded: 'lg' },
-      VBtn: { elevation: 0 },
+      VTextField: field, VSelect: field, VCombobox: field,
+      VSwitch: choice, VCheckbox: choice, VRadioGroup: choice,
+      VBtn: { elevation: 0, rounded: 'pill' },
       VCard: { rounded: 'xl' },
     },
   });

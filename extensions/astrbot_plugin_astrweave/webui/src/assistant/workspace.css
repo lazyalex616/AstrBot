@@ -21,9 +21,10 @@
 .weave h3 { font-size: 1.05rem; }
 .weave p, .weave small { font-size: .89rem; color: var(--aw-note); margin: 0; }
 .weave a { text-decoration: none; color: inherit; }
+.weave .v-alert__content { color: var(--aw-ink); }
+.weave .v-alert__content a { text-decoration: underline; text-underline-offset: .2em; }
 .weave svg { flex-shrink: 0; stroke-width: 1.8px; }
 .weave :is(a,button):focus-visible { outline: 3px solid var(--aw-accent); outline-offset: 2px; }
-.weave .v-btn { text-transform: none; letter-spacing: 0; }
 .weave .v-switch { flex: 0 0 auto; }
 .weave .v-switch .v-label { font-size: .9rem; }
 .aw-line, .aw-actions, .aw-save, .aw-tabs, .aw-row, .aw-tabs a, .aw-links a {
@@ -178,11 +179,9 @@
   .aw-feed { grid-template-columns: minmax(0, 1fr); }
   .aw-hero { min-height: 180px; padding: 22px; gap: 10px; }
   .aw-feed, .aw-shortcuts { gap: 12px; }
-  .aw-connect .aw-select { display: block; padding: 10px; }
-  .aw-connect .aw-select .aw-icon { margin-bottom: 6px; }
   .aw-section { margin-top: 20px; }
   .aw-section .aw-line, .aw-form .aw-line { flex-wrap: wrap; }
-  .aw-steps { margin: 24px 0 12px; }
+  .aw-steps { margin: 16px 0 12px; }
 }
 @container workspace (width < 340px) {
   .aw-shortcuts { grid-template-columns: minmax(0, 1fr); }
@@ -236,11 +235,10 @@ body { margin: 0; }
 .aw-target .aw-warning { padding-left: 10px; border-left: 3px solid rgb(var(--v-theme-warning)); }
 @container workspace (width < 600px) {
   .aw-connect .aw-list { padding: 10px; }
-  .aw-connect .aw-select { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .aw-connect .aw-select { display: block; padding: 10px; }
   .aw-connect .aw-select .aw-icon { display: none; }
   .aw-connect .aw-links { padding-block: 8px 0; margin-top: 4px; }
   .aw-connect .aw-links a { display: none; }
-  .aw-steps { margin-top: 16px; }
 }
 @container editor (width < 430px) {
   .aw-recent { padding: 10px; }

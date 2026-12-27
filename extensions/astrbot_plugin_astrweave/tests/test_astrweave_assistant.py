@@ -134,6 +134,9 @@ async def test_default_and_denied_rules_suppress_native_fallback(assistant):
     plugin = main.Main(context)
     managed = main.ManagedConversation()
     event = incoming()
+    plain = incoming()
+    assert not managed.filter(plain, {"platform": [{"id":"aw_wechat","type":"other"}]})
+    assert not plain.call_llm
     assert managed.filter(event, {}) and event.call_llm
     await plugin.route(event)
     assert event.is_stopped()
@@ -267,7 +270,7 @@ async def test_uncertain_send_is_not_repeated(assistant):
 async def test_authenticated_settings_reject_stale_writers_and_hide_credentials(
     assistant,
 ):
-    state, _, context = assistant
+    state, provider, context = assistant
     from astrbot.dashboard.asgi_runtime import FastAPIAppAdapter
     from astrbot.dashboard.services.plugin_page_service import PluginPageService
 
@@ -361,9 +364,23 @@ async def test_authenticated_settings_reject_stale_writers_and_hide_credentials(
         assert (
             await client.post(
                 url + "/memory/clear",
-                json={"platform_id": "aw_wechat", "session_id": "*"},
+                json={"platform_id": "aw_wechat", "session_id": "*", "revision": 2},
             )
         ).status_code == 200
+        target = {"platform_id": "aw_wechat", "session_id": "*", "revision": 2}
+        assert (
+            await client.post(url + "/memory/clear", json=target, headers=agent)
+        ).status_code == 403
+        assert (
+            await client.post(url + "/memory/clear", json=dict(target, revision=1))
+        ).status_code == 409
+        assert (await client.get(url + "/jobs", headers=agent)).json()["data"] == {
+            "jobs": []
+        }
+        incomplete = dict(
+            state.settings.model_dump(), rules=[{"platform_id": "p", "session_id": "*"}]
+        )
+        assert (await client.post(url, json=incomplete)).status_code == 422
         sample = {
             "rule": {
                 "platform_id": "offline",
@@ -381,6 +398,22 @@ async def test_authenticated_settings_reject_stale_writers_and_hide_credentials(
         assert (await client.post(url + "/test", json=sample)).json()["data"] == {
             "text": "reply"
         }
+        sample.update(text="别回了", mentioned=True)
+        assert (await client.post(url + "/preview", json=sample)).json()["data"] == {
+            "reason": "stop",
+            "direct": False,
+        }
+        del sample["mentioned"]
+        provider.responses.append(LLMResponse("assistant", " "))
+        assert (await client.post(url + "/test", json=sample)).status_code == 502
+        before = state.settings.model_dump()
+        context.get_all_providers = lambda: (_ for _ in ()).throw(
+            ValueError("catalog unavailable")
+        )
+        assert (
+            await client.post(url, json=dict(before, enabled=False))
+        ).status_code == 500
+        assert state.settings.model_dump() == before
         assert not state.jobs
         await plugin.terminate()
         assert not context.registered_web_apis
@@ -853,3 +886,106 @@ async def test_no_regeneration_during_ambiguous_delivery(assistant):
     assert len(provider.calls) == 1
     event.send.assert_awaited_once()
     assert next(iter(state.jobs.values())).state == "uncertain"
+
+
+@pytest.mark.asyncio
+async def test_unrelated_edits_recalls_and_stop_do_not_cancel(assistant):
+    state, provider, context = assistant
+    configure(state)
+    start, finish = asyncio.Event(), asyncio.Event()
+
+    async def wait(**kwargs):
+        start.set()
+        await finish.wait()
+        return LLMResponse("assistant", "done")
+
+    provider.text_chat = wait
+    message = incoming("q")
+    task = asyncio.create_task(handle_event(context, state, message))
+    await asyncio.wait_for(start.wait(), 2)
+    state.save(state.settings.model_copy(deep=True))
+    other = state.settings.model_copy(deep=True)
+    other.rules.append(Rule(platform_id="aw_wechat", session_id="other"))
+    state.save(other)
+    state.recall(room_for(message), "never-used")
+    await handle_event(context, state, incoming("stop", "别回了", sender="different"))
+    finish.set()
+    await asyncio.wait_for(task, 2)
+    message.send.assert_awaited_once()
+    assert state.buffer and not state.tasks
+
+
+@pytest.mark.parametrize("persist", [False, True])
+def test_message_order_and_derived_recall(assistant, persist):
+    import time
+
+    state, _, _ = assistant
+    room = room_for(incoming())
+    stamp = time.time()
+    for mid in ("z", "a"):
+        state.append(room, "scope", mid, "user", mid, persist=persist, created=stamp)
+    state.append(
+        room,
+        "scope",
+        "z",
+        "assistant",
+        "answer",
+        persist=persist,
+        created=stamp,
+        inputs=("z", "a"),
+    )
+
+    def history():
+        return [
+            row["content"]
+            for row in state.recent(
+                room, "scope", 10, persist=persist, before=stamp + 1, inputs=set()
+            )
+        ]
+
+    assert history() == ["z", "a", "answer"]
+    state.recall(room, "a")
+    assert history() == ["z"]
+
+
+@pytest.mark.asyncio
+async def test_negative_votes_are_limited(assistant, monkeypatch):
+    from astrbot_plugin_astrweave.astrweave import turn
+
+    state, provider, context = assistant
+    configure(state, mode="aware")
+    monkeypatch.setattr(
+        turn, "asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": AsyncMock()})
+    )
+    provider.responses.extend(LLMResponse("assistant", "NO") for _ in range(12))
+    for i in range(12):
+        await handle_event(context, state, incoming(str(i), parts=[Plain("ambient")]))
+    assert len(provider.calls) == 6
+    assert all(j.state == "skipped" for j in state.jobs.values())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("withdraw", [False, True])
+async def test_fragment_cancel_and_recall(assistant, monkeypatch, withdraw):
+    from astrbot_plugin_astrweave.astrweave import turn
+
+    monkeypatch.setattr(turn, "JOIN_SECONDS", 0.15)
+    state, provider, context = assistant
+    configure(state)
+    first, second = incoming("a", "primary"), incoming("b", "must not reach provider")
+    first_task = asyncio.create_task(handle_event(context, state, first))
+    second_task = asyncio.create_task(handle_event(context, state, second))
+    await asyncio.sleep(0)
+    room = room_for(first)
+    assert len(state.batches[room].events) == 2
+    if withdraw:
+        state.recall(room, "b")
+        await second_task
+    else:
+        second_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await second_task
+    await first_task
+    assert state.recalled(room, "b") is withdraw
+    first.send.assert_awaited_once()
+    assert "must not reach provider" not in str(provider.calls)
